@@ -5,6 +5,10 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -28,7 +32,6 @@ public class ClockWidget extends Widget {
     private final Typeface bebas;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView timeView;
-    private TextView amPmView;
     private TextView dateView;
 
     private final Runnable tick = new Runnable() {
@@ -55,33 +58,47 @@ public class ClockWidget extends Widget {
     protected View buildView() {
         LinearLayout block = new LinearLayout(ctx);
         block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(dp(3), dp(2), 0, dp(2));
+        block.setPadding(dp(3), dp(1), dp(3), dp(1));
+        block.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // Row height must fit the text's layout height: with font
+        // padding off, Bebas lays out at ~1.0em, so an 86sp time in
+        // the old 64dp row was centred into a too-short box and
+        // Android clipped the glyph tops and bottoms — the digits
+        // rendered sliced (Adarsh, 2026-11-24: "the clock is
+        // fucked"). 74sp in an 82dp row fits whole, and time +
+        // date still fit the 100dp cell.
         LinearLayout timeRow = new LinearLayout(ctx);
         timeRow.setOrientation(LinearLayout.HORIZONTAL);
+        timeRow.setGravity(Gravity.CENTER_VERTICAL);
+        timeRow.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(82)));
         block.addView(timeRow);
 
+        // Time and AM/PM are ONE TextView: the AM/PM is a
+        // relative-size span on the same baseline, so it sits on
+        // the digits' baseline exactly (Adarsh, 2026-11-24 23:23:
+        // the vertically-centred PM "is floating" — align it to
+        // the bottom). A separate PM view can only centre or
+        // bottom-align its box, never the baseline. Letter
+        // spacing stays small: at 0.14 the widest time ("11:19",
+        // five glyphs) plus AM/PM overflowed the 218dp cell and
+        // the PM was clipped off the right edge (verified on TV,
+        // 2026-11-24 23:20).
         timeView = new TextView(ctx);
         timeView.setTextColor(Color.WHITE);
-        timeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 62);
+        timeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 74);
         timeView.setTypeface(bebas);
         timeView.setIncludeFontPadding(false);
-        timeRow.addView(timeView);
-
-        amPmView = new TextView(ctx);
-        amPmView.setTextColor(Color.argb(210, 255, 255, 255));
-        amPmView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        amPmView.setTypeface(bebas);
-        amPmView.setIncludeFontPadding(false);
-        amPmView.setSingleLine(true);
-        amPmView.setGravity(Gravity.BOTTOM);
-        amPmView.setPadding(0, 0, 0, dp(5));
-        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
+        timeView.setSingleLine(true);
+        timeView.setGravity(Gravity.CENTER_VERTICAL);
+        timeView.setLetterSpacing(0.05f);
+        timeView.setLayoutParams(new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.MATCH_PARENT);
-        apLp.setMargins(dp(6), 0, 0, 0);
-        amPmView.setLayoutParams(apLp);
-        timeRow.addView(amPmView);
+            LinearLayout.LayoutParams.MATCH_PARENT));
+        timeRow.addView(timeView);
 
         dateView = new TextView(ctx);
         dateView.setTextColor(Color.rgb(205, 212, 226));
@@ -92,7 +109,7 @@ public class ClockWidget extends Widget {
         LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
-        dLp.setMargins(dp(1), dp(10), 0, 0);
+        dLp.setMargins(dp(2), dp(1), 0, 0);
         dateView.setLayoutParams(dLp);
         block.addView(dateView);
 
@@ -103,8 +120,17 @@ public class ClockWidget extends Widget {
     private void update() {
         if (timeView == null) return;
         Date now = new Date();
-        timeView.setText(new SimpleDateFormat("h:mm", Locale.US).format(now));
-        amPmView.setText(new SimpleDateFormat("a", Locale.US).format(now));
+        String time = new SimpleDateFormat("h:mm", Locale.US).format(now);
+        String amPm = new SimpleDateFormat("a", Locale.US).format(now);
+        // AM/PM at ~24sp (0.33x of 74sp), slightly dimmer, sharing
+        // the digits' baseline; the separating space is inside the
+        // span so it shrinks with the AM/PM.
+        SpannableString ss = new SpannableString(time + " " + amPm);
+        ss.setSpan(new RelativeSizeSpan(0.33f), time.length(), ss.length(),
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new ForegroundColorSpan(Color.argb(210, 255, 255, 255)),
+            time.length(), ss.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        timeView.setText(ss);
         dateView.setText(new SimpleDateFormat("EEEE, MMMM d", Locale.US)
             .format(now).toUpperCase(Locale.US));
     }

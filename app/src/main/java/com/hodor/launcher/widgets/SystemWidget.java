@@ -44,7 +44,7 @@ import java.util.Locale;
 public class SystemWidget extends Widget {
 
     private static final long SAMPLE_MS = 2000L;
-    private static final long FROST_MS = 150L;
+    private static final long FROST_MS = 400L;
 
     private static final int TEXT = Color.rgb(255, 255, 255);
     private static final int TEXT_DIM = Color.rgb(205, 212, 226);
@@ -290,7 +290,7 @@ public class SystemWidget extends Widget {
 
     // ---- frost ------------------------------------------------------
     // Same recipe as the weather widget: a blurred, tinted snapshot
-    // of the live background behind the card, retaken ~7x/second,
+    // of the live background behind the card, retaken ~2.5x/second on a worker thread,
     // edges feathered. Kept inside this bundle — widgets own their
     // rendering end to end.
 
@@ -301,8 +301,27 @@ public class SystemWidget extends Widget {
     private final Runnable frostLoop = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            refreshFrost();
+            // The capture + blur run on the worker thread, never
+            // the main thread: at the old 150 ms on-main cadence
+            // they starved gallery scrolling (audit, 2026-11-25).
+            if (worker != null && !frostQueued.get()) {
+                worker.post(frostTask);
+            }
             main.postDelayed(this, FROST_MS);
+        }
+    };
+
+    private final java.util.concurrent.atomic.AtomicBoolean frostQueued =
+        new java.util.concurrent.atomic.AtomicBoolean();
+
+    private final Runnable frostTask = new Runnable() {
+        @Override public void run() {
+            if (!frostQueued.compareAndSet(false, true)) return;
+            try {
+                if (running) refreshFrost();
+            } finally {
+                frostQueued.set(false);
+            }
         }
     };
 
@@ -311,6 +330,10 @@ public class SystemWidget extends Widget {
         final int w = cardView.getWidth(), h = cardView.getHeight();
         final int vw = backgroundView.getWidth(), vh = backgroundView.getHeight();
         if (w == 0 || h == 0 || vw == 0 || vh == 0) return;
+        // While the app gallery is open the host fades the widget
+        // layer to near-invisible; refreshing frost then is pure
+        // cost during gallery scrolling (audit, 2026-11-25).
+        if (ancestorAlpha() < 0.5f) return;
         final Bitmap frame;
         try {
             frame = backgroundView.getBitmap(
@@ -332,28 +355,42 @@ public class SystemWidget extends Widget {
             return;
         }
         frostBusy = true;
-        new Thread(() -> {
-            Bitmap result = null;
-            try {
-                result = makeFrost(frame, cx, cy, cw, ch, w, h);
-            } catch (Exception ignored) {
+        // Already on the widget's worker thread (see frostLoop):
+        // run the crop/blur inline instead of spawning a thread
+        // per cycle; only the background swap touches the UI.
+        Bitmap result = null;
+        try {
+            result = makeFrost(frame, cx, cy, cw, ch, w, h);
+        } catch (Exception ignored) {
+        }
+        frame.recycle();
+        final Bitmap out = result;
+        main.post(() -> {
+            frostBusy = false;
+            if (out == null) return;
+            if (running && cardView != null) {
+                Bitmap prev = frostBitmap;
+                cardView.setBackground(
+                    new BitmapDrawable(ctx.getResources(), out));
+                frostBitmap = out;
+                if (prev != null && prev != out) prev.recycle();
+            } else {
+                out.recycle();
             }
-            frame.recycle();
-            final Bitmap out = result;
-            main.post(() -> {
-                frostBusy = false;
-                if (out == null) return;
-                if (running && cardView != null) {
-                    Bitmap prev = frostBitmap;
-                    cardView.setBackground(
-                        new BitmapDrawable(ctx.getResources(), out));
-                    frostBitmap = out;
-                    if (prev != null && prev != out) prev.recycle();
-                } else {
-                    out.recycle();
-                }
-            });
-        }, "system-frost").start();
+        });
+    }
+
+    /** Combined alpha of this card and its ancestors: the host
+     *  fades the whole widget layer while the gallery is open. */
+    private float ancestorAlpha() {
+        float a = 1f;
+        View v = cardView;
+        while (v != null) {
+            a *= v.getAlpha();
+            android.view.ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return a;
     }
 
     private Bitmap makeFrost(Bitmap frame, int cx, int cy, int cw, int ch,
