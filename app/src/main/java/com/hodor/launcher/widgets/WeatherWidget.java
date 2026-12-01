@@ -65,7 +65,7 @@ public class WeatherWidget extends Widget {
     private static final double LAT = 37.4530;
     private static final double LON = -122.1817;
     private static final long REFRESH_MS = 30 * 60 * 1000L;
-    private static final long FROST_MS = 150L;
+    private static final long FROST_MS = 400L;
     private static final String API =
         "https://api.open-meteo.com/v1/forecast?latitude=" + LAT + "&longitude=" + LON
         + "&current=temperature_2m,apparent_temperature,weather_code"
@@ -271,11 +271,16 @@ public class WeatherWidget extends Widget {
     // from exactly the card's rectangle: downscaled hard (the
     // downscale itself does most of the softening), box-blurred,
     // tinted, then cut out with a feathered rounded-rect alpha mask.
-    // Snapshots retake ~7x/second so the scene keeps flowing behind
-    // the glass instead of freezing into a uniform wash. The readback
-    // is done at 1/3 scale (the frost's working size anyway), the
-    // feather mask is cached, and the previous frame is recycled on
-    // swap, so the faster cycle stays cheap.
+    // Snapshots retake ~2.5x/second so the scene keeps flowing
+    // behind the glass instead of freezing into a uniform wash.
+    // The cycle used to run at ~7x/second with the capture on the
+    // main thread and a fresh thread spawned per snapshot; it
+    // starved gallery scrolling, so capture + blur now run on the
+    // widget's worker thread and the cycle pauses while the host
+    // has the widget layer faded out (audit, 2026-11-25). The
+    // readback is done at 1/3 scale (the frost's working size
+    // anyway), the feather mask is cached, and the previous frame
+    // is recycled on swap.
 
     private Bitmap frostMask;
     private int frostMaskW, frostMaskH;
@@ -284,8 +289,27 @@ public class WeatherWidget extends Widget {
     private final Runnable frostLoop = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            refreshFrost();
+            // The capture + blur run on the worker thread, never
+            // the main thread: at the old 150 ms on-main cadence
+            // they starved gallery scrolling (audit, 2026-11-25).
+            if (worker != null && !frostQueued.get()) {
+                worker.post(frostTask);
+            }
             main.postDelayed(this, FROST_MS);
+        }
+    };
+
+    private final java.util.concurrent.atomic.AtomicBoolean frostQueued =
+        new java.util.concurrent.atomic.AtomicBoolean();
+
+    private final Runnable frostTask = new Runnable() {
+        @Override public void run() {
+            if (!frostQueued.compareAndSet(false, true)) return;
+            try {
+                if (running) refreshFrost();
+            } finally {
+                frostQueued.set(false);
+            }
         }
     };
 
@@ -294,6 +318,10 @@ public class WeatherWidget extends Widget {
         final int w = cardView.getWidth(), h = cardView.getHeight();
         final int vw = backgroundView.getWidth(), vh = backgroundView.getHeight();
         if (w == 0 || h == 0 || vw == 0 || vh == 0) return;
+        // While the app gallery is open the host fades the widget
+        // layer to near-invisible; refreshing frost then is pure
+        // cost during gallery scrolling (audit, 2026-11-25).
+        if (ancestorAlpha() < 0.5f) return;
         final Bitmap frame;
         try {
             // Read the surface back at the frost's 1/3 working scale:
@@ -319,28 +347,42 @@ public class WeatherWidget extends Widget {
             return;
         }
         frostBusy = true;
-        new Thread(() -> {
-            Bitmap result = null;
-            try {
-                result = makeFrost(frame, cx, cy, cw, ch, w, h);
-            } catch (Exception ignored) {
+        // Already on the widget's worker thread (see frostLoop):
+        // run the crop/blur inline instead of spawning a thread
+        // per cycle; only the background swap touches the UI.
+        Bitmap result = null;
+        try {
+            result = makeFrost(frame, cx, cy, cw, ch, w, h);
+        } catch (Exception ignored) {
+        }
+        frame.recycle();
+        final Bitmap out = result;
+        main.post(() -> {
+            frostBusy = false;
+            if (out == null) return;
+            if (running && cardView != null) {
+                Bitmap prev = frostBitmap;
+                cardView.setBackground(
+                    new BitmapDrawable(ctx.getResources(), out));
+                frostBitmap = out;
+                if (prev != null && prev != out) prev.recycle();
+            } else {
+                out.recycle();
             }
-            frame.recycle();
-            final Bitmap out = result;
-            main.post(() -> {
-                frostBusy = false;
-                if (out == null) return;
-                if (running && cardView != null) {
-                    Bitmap prev = frostBitmap;
-                    cardView.setBackground(
-                        new BitmapDrawable(ctx.getResources(), out));
-                    frostBitmap = out;
-                    if (prev != null && prev != out) prev.recycle();
-                } else {
-                    out.recycle();
-                }
-            });
-        }, "weather-frost").start();
+        });
+    }
+
+    /** Combined alpha of this card and its ancestors: the host
+     *  fades the whole widget layer while the gallery is open. */
+    private float ancestorAlpha() {
+        float a = 1f;
+        View v = cardView;
+        while (v != null) {
+            a *= v.getAlpha();
+            android.view.ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return a;
     }
 
     private Bitmap makeFrost(Bitmap frame, int cx, int cy, int cw, int ch,

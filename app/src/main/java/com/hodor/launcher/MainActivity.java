@@ -1,7 +1,9 @@
 package com.hodor.launcher;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import com.hodor.launcher.widgets.ClockWidget;
+import com.hodor.launcher.widgets.NowPlayingWidget;
 import com.hodor.launcher.widgets.SystemWidget;
 import com.hodor.launcher.widgets.WeatherWidget;
 import com.hodor.launcher.widgets.WidgetHost;
@@ -19,12 +21,15 @@ import android.content.res.AssetFileDescriptor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SurfaceTexture;
@@ -49,6 +54,7 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.HorizontalScrollView;
@@ -96,8 +102,8 @@ import java.util.Set;
  *  - Move: pick the tile up, steer with left/right (it swaps with the
  *    neighbour), OK or long-press again to drop, Back cancels.
  *  - Hide from home screen: the app stays installed and moves to the
- *    overflow section — the bar's last entry, a chevron, expands a grid
- *    below the bar holding the hidden apps; long-press there to show an
+ *    overflow section — pressing DOWN in the bar opens a grid below
+ *    the bar holding the hidden apps; long-press there to show an
  *    app on the home screen again.
  *  - Change icon: opens the icon picker — the app's own icon, any
  *    designs bundled for that app, and letter monograms rendered
@@ -235,8 +241,7 @@ public class MainActivity extends Activity {
 
     /** Whether the bar's overflow section (hidden apps) is expanded. */
     private boolean expanded = false;
-    private View expandTileView;
-    private ImageView expandIcon;
+    /** The bar glow currently on screen, refitted on scroll. */
     private boolean pickerOpen = false;
     private AppEntry pickerApp;
     private boolean pickerFromGrid = false;
@@ -253,6 +258,13 @@ public class MainActivity extends Activity {
     private int sndCancel;
 
     private volatile boolean appsDirty = true;
+
+    /** The all-apps grid is built once and reused across
+     *  expand/collapse cycles; anything that changes the app set,
+     *  order or hidden set (every populateBar) marks it stale and
+     *  the next expand rebuilds it. Rebuilding on every expand
+     *  froze the gallery and reset its scroll (audit, 2026-11-25). */
+    private boolean gridDirty = true;
     private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -419,18 +431,38 @@ public class MainActivity extends Activity {
                 setExpanded(false);
                 return true;
             }
-            // Collapsed, the bar is a single row with nothing below it.
-            // An unhandled DOWN falls through to the horizontal scroller,
-            // which on this TV answers it by scrolling sideways — swallow
-            // it while focus is in the bar. Expanded, the overflow grid IS
-            // below, so DOWN goes through to focus search. Nothing is
-            // above the bar either (the header holds no focusables, and
-            // the corner gear is gone), so UP is swallowed the same way.
+            // UP from the grid's top row collapses back to the bar —
+            // the mirror of DOWN opening the grid (Adarsh, 2026-11-26:
+            // he wants to scroll up out of the gallery, not reach for
+            // Back or Home). setExpanded(false) rescues focus to the
+            // bar tile in the same column. UP from any other row goes
+            // through to focus search as usual.
+            if (expanded && !pickerOpen && moveIndex < 0
+                    && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP) {
+                View focus = getCurrentFocus();
+                if (focus != null && isDescendantOf(focus, allAppsSection)
+                        && gridFocusIndex(focus) < COLUMNS) {
+                    playNav(sndCursor);
+                    setExpanded(false);
+                    return true;
+                }
+            }
+            // DOWN in the bar opens the all-apps grid and moves focus
+            // into it, landing in the same column the bar focus was in
+            // (Adarsh, 2026-11-24 — replaces the old chevron tile, and
+            // the even older behaviour of swallowing DOWN outright,
+            // which the scroller otherwise answers by scrolling
+            // sideways). Expanded, the grid IS below, so DOWN goes
+            // through to focus search. Nothing is above the bar (the
+            // header holds no focusables), so UP is swallowed.
             if (!pickerOpen && moveIndex < 0) {
                 View focus = getCurrentFocus();
                 if (focus != null && isDescendantOf(focus, barScroll)) {
                     if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN
                             && !expanded) {
+                        playNav(sndCursor);
+                        setExpanded(true);
+                        focusFirstGridTile();
                         return true;
                     }
                     if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP) {
@@ -622,6 +654,7 @@ public class MainActivity extends Activity {
         widgetHost.registerWidget(new ClockWidget(this));
         widgetHost.registerWidget(new WeatherWidget(this));
         widgetHost.registerWidget(new SystemWidget(this));
+        widgetHost.registerWidget(new NowPlayingWidget(this));
         widgetHost.setBackgroundView(bgVideo);
         widgetHost.setEditModeListener(this::focusBarFirstTile);
         rootFrame.addView(widgetHost, new FrameLayout.LayoutParams(
@@ -786,8 +819,30 @@ public class MainActivity extends Activity {
                 moveSnapshot = null;
                 populateBar(apps, 0);
                 if (expanded) populateAllApps();
+                pregenGridGlows(apps);
             });
         }, "app-scan").start();
+    }
+
+    /** Warm the grid glow cache off the UI thread: generating a
+     *  dozen blurred bitmaps during the first expand froze the
+     *  gallery for a beat (audit, 2026-11-25). The caches are
+     *  concurrent maps, so this can race tile creation safely —
+     *  worst case a bitmap is generated twice. */
+    private void pregenGridGlows(List<AppEntry> apps) {
+        new Thread(() -> {
+            for (AppEntry app : apps) {
+                try {
+                    makeGlowBitmap(app.component.getPackageName()
+                        + ":grid", cleanIcon(app), 95, 24, false, true);
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                makeGlowBitmap("glyph", null, 95, 24, true, true);
+            } catch (Exception ignored) {
+            }
+        }, "glow-pregen").start();
     }
 
     private List<AppEntry> loadLaunchableApps() {
@@ -890,22 +945,19 @@ public class MainActivity extends Activity {
         for (int i = 0; i < vis.size(); i++) {
             FrameLayout shell = makeBarTile(vis.get(i), i);
             bar.addView(shell);
-            tiles.add(shell.getChildAt(0));
+            tiles.add(findFocusable(shell));
         }
 
-        // Last in the bar: the expand arrow, toggling the overflow
-        // section below the bar. (TV Settings used to sit here too, but
-        // it duplicates the header gear — the gear is the one door now.)
-        FrameLayout expandShell = makeExpandTile();
-        bar.addView(expandShell);
-        expandTileView = expandShell.getChildAt(0);
-        tiles.add(expandTileView);
+        // No expand tile in the bar anymore (Adarsh, 2026-11-24): the
+        // chevron is gone — pressing DOWN in the bar opens the all-apps
+        // grid below and moves focus into it.
 
         if (!pickerOpen) {
             View target = (focusIndex >= 0 && focusIndex < tiles.size())
                 ? tiles.get(focusIndex) : tiles.get(0);
             target.post(target::requestFocus);
         }
+        gridDirty = true;
     }
 
     // ---------------------------------------------------- overflow section
@@ -924,13 +976,14 @@ public class MainActivity extends Activity {
             shown++;
         }
         allAppsEmpty.setVisibility(shown == 0 ? View.VISIBLE : View.GONE);
+        gridDirty = false;
     }
 
     /** Expand/collapse the overflow section under the bar. */
     private void setExpanded(boolean expand) {
         if (expand == expanded) return;
         expanded = expand;
-        if (expanded) populateAllApps();
+        if (expanded && gridDirty) populateAllApps();
         allAppsSection.setVisibility(expanded ? View.VISIBLE : View.GONE);
         // Widgets recede into the background while the app selector
         // is open: scrolling the grid slides tiles up into their
@@ -941,21 +994,67 @@ public class MainActivity extends Activity {
                 .alpha(expanded ? 0.18f : 1f)
                 .setDuration(180)
                 .start();
-        }
-        if (expandIcon != null) {
-            expandIcon.setImageDrawable(getDrawable(expanded
-                ? R.drawable.ic_chevron_up : R.drawable.ic_chevron_down));
-            expandIcon.setContentDescription(expanded ? "Fewer apps" : "More apps");
+            // Z-order follows the fade. widgetHost is added to
+            // rootFrame AFTER root, so it draws on top of the
+            // content layer — and at 18% alpha the ghosted widgets
+            // still drew OVER the grid icons (Adarsh, 2026-11-26:
+            // "the app icons should be above the widgets, even
+            // though it's fainted"). While expanded, drop the
+            // widget layer behind root (above the background
+            // video); on collapse, restore it to the front.
+            // Overlays (app menu, widget panel) are added to
+            // rootFrame when opened, so they land on top either
+            // way, and the Widgets tile collapses the grid before
+            // opening its panel, so edit mode never runs with
+            // the layers swapped.
+            if (widgetHost.getParent() instanceof ViewGroup) {
+                ViewGroup frame = (ViewGroup) widgetHost.getParent();
+                frame.removeView(widgetHost);
+                FrameLayout.LayoutParams lp =
+                    new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT);
+                if (expanded) {
+                    frame.addView(widgetHost, 1, lp);
+                } else {
+                    frame.addView(widgetHost, lp);
+                }
+            }
         }
         if (!expanded) {
-            // If focus was inside the collapsing section, rescue it.
+            // If focus was inside the collapsing section, rescue it to
+            // the bar tile in the same column.
             View f = getCurrentFocus();
-            if (f != null && isDescendantOf(f, allAppsSection)
-                    && expandTileView != null) {
-                expandTileView.post(expandTileView::requestFocus);
+            if (f != null && isDescendantOf(f, allAppsSection)) {
+                int col = gridFocusColumn(f);
+                int idx = Math.min(col, bar.getChildCount() - 1);
+                if (idx >= 0) {
+                    View t = findFocusable(bar.getChildAt(idx));
+                    if (t != null) t.post(t::requestFocus);
+                }
             }
         }
     }
+
+
+    /** Column (0-based) of the grid tile holding this focused view. */
+    private int gridFocusColumn(View focus) {
+        int idx = gridFocusIndex(focus);
+        return idx >= 0 ? idx % COLUMNS : 0;
+    }
+
+
+    /** Index of the grid tile holding this focused view, or -1. */
+    private int gridFocusIndex(View focus) {
+        View v = focus;
+        while (v != null && v.getParent() != allAppsGrid) {
+            Object p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        if (v == null) return -1;
+        return allAppsGrid.indexOfChild(v);
+    }
+
 
     private void focusFirstGridTile() {
         if (allAppsGrid.getChildCount() > 0) {
@@ -1000,7 +1099,8 @@ public class MainActivity extends Activity {
         return app.icon;
     }
 
-    private final Map<String, Drawable> cleanIconCache = new HashMap<>();
+    private final Map<String, Drawable> cleanIconCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * The tile icon (Adarsh, 2026-11-15): the app's art rendered
@@ -1381,34 +1481,484 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Focus language for app tiles (Adarsh, 2026-11-21, glow draft 2):
+    // a PROPER glow. The Nov 19 glow was a radial-gradient drawable —
+    // geometrically a circle — and read as a faint ring around the
+    // icon. This glow is the icon's own artwork, blurred hard and
+    // placed behind the icon at twice its size, so the light looks
+    // emitted by the icon itself and follows its shape and colours
+    // (the tvOS ambient-glow idea). There is no drawn edge anywhere:
+    // the falloff is the blur itself. At rest every app icon keeps
+    // its small dp(3) elevation shadow; on focus the shadow
+    // crossfades out while the glow fades in. One rule, shared by
+    // the home bar and the overflow grid. (The Dock-magnification
+    // draft of the same morning is preserved in hodor-launcher-mag/.)
+    private static final long GLOW_IN_MS = 150;
+    private static final long GLOW_OUT_MS = 350;
+    private static final float GLOW_ALPHA = 0.95f;
+
+    /** Glow bitmaps are generated at half resolution and stretched
+     *  by their ImageView: a blur this heavy has no detail to lose,
+     *  and the smaller bitmaps cut generation time, cache memory
+     *  and per-frame texture sampling by ~4x (audit, 2026-11-25). */
+    private static final float GLOW_RES = 0.5f;
+
+    private final java.util.Map<String, Bitmap> glowCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Per-icon glow strength, set when the bitmap is generated:
+     *  bright artwork blooms softer, dark artwork at full strength,
+     *  so every icon's perceived glow lands in the same place. */
+    private final java.util.Map<String, Float> glowAlphas =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Fade a glow view in or out, to the icon's own target alpha. */
+    private void fadeGlow(View glow, boolean show) {
+        float target = GLOW_ALPHA;
+        Object tag = glow.getTag();
+        if (tag instanceof Float) target = (Float) tag;
+        glow.animate().cancel();
+        glow.animate()
+            .alpha(show ? target : 0f)
+            .setDuration(show ? GLOW_IN_MS : GLOW_OUT_MS)
+            .setInterpolator(new DecelerateInterpolator())
+            .start();
+    }
+
+
+    /** Crossfade a view's elevation shadow instead of snapping it. */
+    private void animateElevation(View v, float to) {
+        ValueAnimator anim = ValueAnimator.ofFloat(v.getElevation(), to);
+        anim.setDuration(200);
+        anim.setInterpolator(new DecelerateInterpolator());
+        anim.addUpdateListener(
+            a -> v.setElevation((float) a.getAnimatedValue()));
+        anim.start();
+    }
+
+    /**
+     * The glow bitmap for an icon: its artwork drawn centred in a
+     * canvas three times its size, then box-blurred (3 iterations ≈
+     * Gaussian) until only bloom is left. The wide canvas and blur
+     * let the falloff reach zero well inside the bitmap — at twice
+     * the size with a tighter blur the bloom was still bright at
+     * the bitmap's edge, so the glow read as a hard rectangle (a
+     * "slab", worst on square icons in the grid) instead of light.
+     * The icon's average luminance sets its fade-in alpha (see
+     * glowAlphas): under a flat alpha a bright solid icon blooms
+     * far harder than a dark one. With whiteSilhouette the source
+     * is a plain white rounded rect in the icon's shape, for glyph
+     * tiles whose art has no body to bloom. Cached per key.
+     * Generation is NOT cheap (a few hundred ms of blur work at
+     * full size on the TV's cores): bitmaps are made at half
+     * resolution (GLOW_RES) and grid glows are pre-generated on a
+     * background thread after the app scan (see pregenGridGlows),
+     * so the UI thread only ever generates the bar's handful.
+     */
+    private Bitmap makeGlowBitmap(String key, Drawable src,
+            int iconDp, int radiusDp, boolean whiteSilhouette,
+            boolean wideBlur) {
+        Bitmap cached = glowCache.get(key);
+        if (cached != null) return cached;
+        int iconPx = Math.max(16, Math.round(dp(iconDp) * GLOW_RES));
+        int size = iconPx * 3;
+        int off = (size - iconPx) / 2;
+        float targetAlpha = GLOW_ALPHA;
+        Bitmap bmp = Bitmap.createBitmap(size, size,
+            Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        // Grid glows draw their source at 0.78x: the first softening
+        // round (wider blur + radial mask) still left a squarish
+        // plateau on solid icons like Prime Video, because the
+        // blurred square's bright core is the size of the icon
+        // itself and the mask held full alpha across it. A smaller
+        // source shrinks that core well inside the falloff, so what
+        // escapes is only the round skirt (Adarsh, 2026-11-24:
+        // "I hover on Amazon, the glow still looks fucked").
+        float drawPx = wideBlur ? iconPx * 0.78f : iconPx;
+        int doff = Math.round((size - drawPx) / 2f);
+        if (whiteSilhouette) {
+            targetAlpha = 0.45f;  // white blooms read strong already
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(0xFFFFFFFF);
+            float rad = dp(radiusDp) * GLOW_RES * (drawPx / iconPx);
+            c.drawRoundRect(new RectF(doff, doff,
+                doff + drawPx, doff + drawPx), rad, rad, p);
+        } else {
+            Bitmap iconBmp = Bitmap.createBitmap(iconPx, iconPx,
+                Bitmap.Config.ARGB_8888);
+            Canvas ic = new Canvas(iconBmp);
+            Drawable d = src;
+            if (src.getConstantState() != null) {
+                d = src.getConstantState().newDrawable().mutate();
+            }
+            d.setBounds(0, 0, iconPx, iconPx);
+            d.draw(ic);
+            // Per-icon glow strength from the artwork's average
+            // luminance: TizenTube's solid cyan or Downloader's
+            // orange fills the whole tile and blooms far harder
+            // than Spotify's dark art under the same alpha, so
+            // bright icons fade in softer and dark ones keep full
+            // strength — perceived brightness evens out.
+            int[] ip = new int[iconPx * iconPx];
+            iconBmp.getPixels(ip, 0, iconPx, 0, 0, iconPx, iconPx);
+            double wSum = 0, lSum = 0;
+            for (int p : ip) {
+                int a = (p >> 24) & 0xFF;
+                if (a == 0) continue;
+                double wgt = a / 255.0;
+                lSum += wgt * (0.299 * ((p >> 16) & 0xFF)
+                    + 0.587 * ((p >> 8) & 0xFF)
+                    + 0.114 * (p & 0xFF));
+                wSum += wgt;
+            }
+            double lum = wSum > 0 ? (lSum / wSum) / 255.0 : 0.3;
+            targetAlpha = (float) (GLOW_ALPHA
+                * Math.pow(0.30 / Math.max(lum, 0.08), 0.7));
+            if (targetAlpha > 1f) targetAlpha = 1f;
+            if (targetAlpha < 0.45f) targetAlpha = 0.45f;
+            // Brighten as it's laid into the glow canvas: a bloom is
+            // light, so it has to be brighter than the artwork —
+            // a plain blurred copy of a dark icon just looks dirty.
+            ColorMatrix boost = new ColorMatrix(new float[] {
+                1.7f, 0, 0, 0, 24,
+                0, 1.7f, 0, 0, 24,
+                0, 0, 1.7f, 0, 24,
+                0, 0, 0, 1, 0 });
+            boost.postConcat(new ColorMatrix(new float[] {
+                0.213f + 0.787f * 1.35f, 0.715f - 0.715f * 1.35f, 0.072f - 0.072f * 1.35f, 0, 0,
+                0.213f - 0.213f * 1.35f, 0.715f + 0.285f * 1.35f, 0.072f - 0.072f * 1.35f, 0, 0,
+                0.213f - 0.213f * 1.35f, 0.715f - 0.715f * 1.35f, 0.072f + 0.928f * 1.35f, 0, 0,
+                0, 0, 0, 1, 0 }));
+            Paint gp = new Paint();
+            gp.setColorFilter(new ColorMatrixColorFilter(boost));
+            if (wideBlur) {
+                c.drawBitmap(iconBmp, null,
+                    new RectF(doff, doff, doff + drawPx, doff + drawPx),
+                    gp);
+            } else {
+                c.drawBitmap(iconBmp, off, off, gp);
+            }
+        }
+        if (wideBlur) {
+            // Round the source BEFORE blurring — and cut it with
+            // a disc SMALLER than the source square. cleanIcon()
+            // returns the raw artwork unmasked (the icon view's
+            // rounded corners come only from its outline clip),
+            // so the glow source is a sharp-cornered square. The
+            // old radius (0.72 x drawPx) was almost exactly the
+            // square's half-diagonal, so the corners survived the
+            // cut nearly intact and the blurred result kept a
+            // squarish plateau that read as a hard-edged plate
+            // behind the tile, its top edge looking sliced flat
+            // (Adarsh's photo, 2026-11-24 23:26; still visible in
+            // the fix10 hover crop, 2026-11-25 00:33). A disc of
+            // 0.44 x iconPx (vs the square's 0.39 half-width)
+            // consumes the corners entirely and bites the edges,
+            // leaving a soft disc of artwork colour; the Gaussian
+            // blur then keeps every contour round.
+            Paint preMask = new Paint(Paint.ANTI_ALIAS_FLAG);
+            float pc = size / 2f;
+            float pr = iconPx * 0.44f;
+            preMask.setShader(new RadialGradient(pc, pc, pr,
+                new int[] {0xFFFFFFFF, 0xFFFFFFFF, 0x00000000},
+                new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            preMask.setXfermode(
+                new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+            new Canvas(bmp).drawRect(0, 0, size, size, preMask);
+        }
+        // Grid tiles blur wider than the bar's: a fully opaque
+        // square icon blurred tight keeps a flat bright plateau
+        // the size of the icon, and around a small grid tile (with
+        // a label right below) that plateau reads as a glowing
+        // box. The wider blur melts the plateau below the icon's
+        // footprint so only the soft skirt shows.
+        boxBlur(bmp, Math.max(8, iconPx / (wideBlur ? 2 : 4)));
+        if (wideBlur) {
+            // Grid glows get NO core pass, and the radial falloff
+            // mask now runs the FULL radius with a long smooth
+            // ramp, reaching zero only at the bitmap's edge. The
+            // previous mask (zero by 0.55 of the radius) was meant
+            // to kill a faint tail the panel could sharpen into a
+            // plate edge — but the plate was the square source,
+            // fixed by the disc window above; what the tight mask
+            // actually did was fence the wide blur into a ~78dp
+            // disc whose linear-ramp boundary read as a HARD CUT
+            // around the hovered icon (Adarsh, 2026-11-26). The
+            // bar glow — the approved look — has no mask at all:
+            // the blur dies on its own inside the canvas. So here
+            // the mask only shepherds the very outside of the
+            // falloff and never draws a boundary of its own.
+            Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            float r = size / 2f;
+            maskPaint.setShader(new RadialGradient(r, r, r,
+                new int[] {0xFFFFFFFF, 0xE6FFFFFF, 0x99FFFFFF,
+                    0x00000000},
+                new float[] {0f, 0.4f, 0.75f, 1f},
+                Shader.TileMode.CLAMP));
+            maskPaint.setXfermode(
+                new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+            new Canvas(bmp).drawRect(0, 0, size, size, maskPaint);
+        } else {
+            // A second pass of the bloom over itself at ~47%
+            // strength (Adarsh, 2026-11-21: "a bit more intense"
+            // — twice, in steps): densifies the core so the glow
+            // reads as light, without widening the halo. Bar only;
+            // in the grid this is what boxed the glow up.
+            Bitmap core = bmp.copy(Bitmap.Config.ARGB_8888, false);
+            Paint corePaint = new Paint();
+            corePaint.setAlpha(120);
+            new Canvas(bmp).drawBitmap(core, 0, 0, corePaint);
+        }
+        if (wideBlur) {
+            // The disc window removes glow energy; hand some
+            // back at the view so the grid halo stays clearly
+            // visible (peak bitmap alpha is unchanged in shape,
+            // this only lifts the fade-in target).
+            targetAlpha = Math.min(1f, targetAlpha * 1.25f);
+        }
+        glowAlphas.put(key, targetAlpha);
+        glowCache.put(key, bmp);
+        return bmp;
+    }
+
+    /** Iterative box blur (3 passes ≈ Gaussian), in place.
+     *  Premultiplies first so transparent pixels don't bleed dark
+     *  fringes into the bloom. */
+    private static void boxBlur(Bitmap bmp, int radius) {
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int[] px = new int[w * h];
+        bmp.getPixels(px, 0, w, 0, 0, w, h);
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i], a = (p >> 24) & 0xFF;
+            if (a == 0) { px[i] = 0; continue; }
+            if (a == 255) continue;
+            int r = ((p >> 16) & 0xFF) * a / 255;
+            int g = ((p >> 8) & 0xFF) * a / 255;
+            int b = (p & 0xFF) * a / 255;
+            px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        int[] tmp = new int[w * h];
+        for (int i = 0; i < 3; i++) {
+            blurPass(px, tmp, w, h, radius, true);
+            blurPass(px, tmp, w, h, radius, false);
+        }
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i], a = (p >> 24) & 0xFF;
+            if (a == 0 || a == 255) continue;
+            int r = Math.min(255, ((p >> 16) & 0xFF) * 255 / a);
+            int g = Math.min(255, ((p >> 8) & 0xFF) * 255 / a);
+            int b = Math.min(255, (p & 0xFF) * 255 / a);
+            px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        bmp.setPixels(px, 0, w, 0, 0, w, h);
+    }
+
+    private static void blurPass(int[] px, int[] tmp, int w, int h,
+            int radius, boolean horizontal) {
+        int count = radius * 2 + 1;
+        if (horizontal) {
+            for (int y = 0; y < h; y++) {
+                int base = y * w;
+                long a = 0, r = 0, g = 0, b = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    int p = px[base + clampPx(i, 0, w - 1)];
+                    a += (p >> 24) & 0xFF; r += (p >> 16) & 0xFF;
+                    g += (p >> 8) & 0xFF; b += p & 0xFF;
+                }
+                for (int x = 0; x < w; x++) {
+                    tmp[base + x] = ((int) (a / count) << 24)
+                        | ((int) (r / count) << 16)
+                        | ((int) (g / count) << 8) | (int) (b / count);
+                    int outP = px[base + clampPx(x - radius, 0, w - 1)];
+                    int inP = px[base + clampPx(x + radius + 1, 0, w - 1)];
+                    a -= (outP >> 24) & 0xFF; r -= (outP >> 16) & 0xFF;
+                    g -= (outP >> 8) & 0xFF; b -= outP & 0xFF;
+                    a += (inP >> 24) & 0xFF; r += (inP >> 16) & 0xFF;
+                    g += (inP >> 8) & 0xFF; b += inP & 0xFF;
+                }
+            }
+        } else {
+            for (int x = 0; x < w; x++) {
+                long a = 0, r = 0, g = 0, b = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    int p = px[clampPx(i, 0, h - 1) * w + x];
+                    a += (p >> 24) & 0xFF; r += (p >> 16) & 0xFF;
+                    g += (p >> 8) & 0xFF; b += p & 0xFF;
+                }
+                for (int y = 0; y < h; y++) {
+                    tmp[y * w + x] = ((int) (a / count) << 24)
+                        | ((int) (r / count) << 16)
+                        | ((int) (g / count) << 8) | (int) (b / count);
+                    int outP = px[clampPx(y - radius, 0, h - 1) * w + x];
+                    int inP = px[clampPx(y + radius + 1, 0, h - 1) * w + x];
+                    a -= (outP >> 24) & 0xFF; r -= (outP >> 16) & 0xFF;
+                    g -= (outP >> 8) & 0xFF; b -= outP & 0xFF;
+                    a += (inP >> 24) & 0xFF; r += (inP >> 16) & 0xFF;
+                    g += (inP >> 8) & 0xFF; b += inP & 0xFF;
+                }
+            }
+        }
+        System.arraycopy(tmp, 0, px, 0, px.length);
+    }
+
+    private static int clampPx(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    /** The full-bleed outline: today's rounded rect + clip. */
+    private void setRoundRectOutline(ImageView icon, float radiusPx) {
+        icon.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(),
+                    view.getHeight(), radiusPx);
+            }
+        });
+        icon.setClipToOutline(true);
+    }
+
+    /**
+     * Shape the icon view's elevation outline from its artwork.
+     * Android casts elevation shadows from the view's OUTLINE, not
+     * from the bitmap's alpha, so the old fixed rounded-rect outline
+     * gave every icon a rounded-SQUARE shadow. Full-bleed art hides
+     * that; art that floats on transparency exposes it — the TCL
+     * User Center icon is a light circle with a person glyph, and it
+     * sat on a weird dark square blob (Adarsh, 2026-11-30).
+     *
+     * The artwork is rasterized small (the same constant-state copy
+     * makeGlowBitmap draws) and its alpha sampled: if the corners
+     * are transparent while the centre is opaque, the art floats —
+     * its opaque bounding box becomes an OVAL outline, and clipping
+     * is turned OFF so non-elliptical art is never cut by it (the
+     * shadow stays approximate, but it is never a square). If the
+     * corners are opaque the art is full-bleed and keeps today's
+     * rounded-rect outline + clip exactly. Corner/centre tests use
+     * the max alpha over a small patch, not a single pixel: a
+     * standard rounded-square icon is transparent at the exact
+     * corner point, and a single-pixel centre sample could land in
+     * a glyph's hole.
+     */
+    private void applyIconOutline(ImageView icon, Drawable art,
+            float radiusPx) {
+        final int n = 96;
+        Bitmap bmp = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Drawable d = art;
+        if (art.getConstantState() != null) {
+            d = art.getConstantState().newDrawable().mutate();
+        }
+        d.setBounds(0, 0, n, n);
+        d.draw(c);
+        int[] px = new int[n * n];
+        bmp.getPixels(px, 0, n, 0, 0, n, n);
+        bmp.recycle();
+
+        // Corner patches: from the 4% inset extending inward ~10%.
+        int inset = Math.max(2, Math.round(n * 0.04f));
+        int span = Math.max(2, Math.round(n * 0.10f));
+        int cornerMax = 0;
+        int[][] cornerOrigins = {
+            {inset, inset}, {n - inset - span, inset},
+            {inset, n - inset - span}, {n - inset - span, n - inset - span}};
+        for (int[] o : cornerOrigins) {
+            for (int y = o[1]; y < o[1] + span; y++) {
+                for (int x = o[0]; x < o[0] + span; x++) {
+                    int a = (px[y * n + x] >> 24) & 0xFF;
+                    if (a > cornerMax) cornerMax = a;
+                }
+            }
+        }
+        int centerMax = 0;
+        int ch = Math.max(2, Math.round(n * 0.06f));
+        for (int y = n / 2 - ch; y < n / 2 + ch; y++) {
+            for (int x = n / 2 - ch; x < n / 2 + ch; x++) {
+                int a = (px[y * n + x] >> 24) & 0xFF;
+                if (a > centerMax) centerMax = a;
+            }
+        }
+        if (cornerMax >= 32 || centerMax <= 128) {
+            // Full-bleed art (or nothing solid at the centre to
+            // anchor a shape to): keep today's behaviour exactly.
+            setRoundRectOutline(icon, radiusPx);
+            return;
+        }
+        // Floating art: opaque bounding box -> oval outline.
+        int minX = n, minY = n, maxX = -1, maxY = -1;
+        for (int y = 0; y < n; y++) {
+            for (int x = 0; x < n; x++) {
+                if (((px[y * n + x] >> 24) & 0xFF) > 32) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        if (maxX < 0) {  // nothing opaque at all: no shape to follow
+            setRoundRectOutline(icon, radiusPx);
+            return;
+        }
+        // cleanIcon art is square and the icon views are square, so
+        // the raster maps proportionally onto the view (FIT_CENTER).
+        final float fx0 = minX / (float) n, fy0 = minY / (float) n;
+        final float fx1 = (maxX + 1) / (float) n,
+                    fy1 = (maxY + 1) / (float) n;
+        icon.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setOval(
+                    Math.round(fx0 * view.getWidth()),
+                    Math.round(fy0 * view.getHeight()),
+                    Math.round(fx1 * view.getWidth()),
+                    Math.round(fy1 * view.getHeight()));
+            }
+        });
+        // No clip: the oval only shapes the shadow. Clipping to it
+        // would slice any art that isn't itself an ellipse.
+        icon.setClipToOutline(false);
+    }
+
     /**
      * A home-bar tile: the bare app icon, no card, no label — a dock.
-     * Hover is a 12% lift with a solid elevation shadow (native elevation,
-     * so it can never disturb the layout the way the old shadow view did).
+     * At rest the icon sits on a small elevation shadow; on focus the
+     * shadow crossfades out while the icon's own blurred bloom fades
+     * in behind it (see makeGlowBitmap), with a 12% scale lift.
      */
     private FrameLayout makeBarTile(AppEntry app, int index) {
         FrameLayout shell = tileShell(true);
 
+        // The proper glow: the icon's own artwork, blurred into a
+        // bloom and laid behind the icon at twice its size.
+        Drawable iconArt = cleanIcon(app);
+        ImageView glow = new ImageView(this);
+        glow.setImageBitmap(makeGlowBitmap(
+            app.component.getPackageName(), iconArt, 104, 32, false, false));
+        glow.setTag(glowAlphas.get(app.component.getPackageName()));
+        glow.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams glowParams =
+            new FrameLayout.LayoutParams(dp(312), dp(312));
+        glowParams.gravity = Gravity.CENTER;
+        glow.setLayoutParams(glowParams);
+        glow.setAlpha(0f);
+        shell.addView(glow);
+
         ImageView icon = new ImageView(this);
-        icon.setImageDrawable(cleanIcon(app));
+        icon.setImageDrawable(iconArt);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         FrameLayout.LayoutParams iconParams =
-            new FrameLayout.LayoutParams(dp(112), dp(112));
+            new FrameLayout.LayoutParams(dp(104), dp(104));
         iconParams.gravity = Gravity.CENTER;
         icon.setLayoutParams(iconParams);
         icon.setFocusable(true);
         icon.setClickable(true);
+        icon.setDefaultFocusHighlightEnabled(false);
         icon.setContentDescription(app.label);
         icon.setOutlineAmbientShadowColor(0xFF000000);
         icon.setOutlineSpotShadowColor(0xFF000000);
-        float radius = dp(34);
-        icon.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-            }
-        });
-        icon.setClipToOutline(true);
+        icon.setElevation(dp(3));  // resting shadow
+        applyIconOutline(icon, iconArt, dp(32));
 
         icon.setOnClickListener(v -> {
             if (moveIndex >= 0) {
@@ -1428,15 +1978,17 @@ public class MainActivity extends Activity {
         });
         icon.setOnFocusChangeListener((v, hasFocus) -> {
             boolean moving = index == moveIndex;
-            // Scale the icon itself, not the shell: the elevation shadow
-            // lives on the icon, and scaling a parent wrapper while the
-            // child casts the shadow slices the shadow with a hard edge.
-            // Lower elevation than before — a tighter shadow reads
-            // darker and fades out faster.
-            v.setElevation(moving ? dp(18) : hasFocus ? dp(9) : 0f);
+            // Scale the icon itself, not the shell: scaling a parent
+            // wrapper while the child is elevated slices the shadow
+            // with a hard edge.
             float scale = moving ? 1.15f : hasFocus ? 1.12f : 1.0f;
             v.setScaleX(scale);
             v.setScaleY(scale);
+            // The resting shadow crossfades out as the glow fades in;
+            // while an icon is being carried (move mode) the big carry
+            // shadow stays and the glow stays off.
+            animateElevation(v, moving ? dp(18) : hasFocus ? 0f : dp(3));
+            fadeGlow(glow, hasFocus && !moving);
         });
 
         shell.addView(icon);
@@ -1453,32 +2005,60 @@ public class MainActivity extends Activity {
         cell.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
-        cell.setPadding(dp(6), dp(10), dp(6), dp(10));
+        // Vertical spacing is budgeted so the focused icon (95dp at
+        // 1.08 = 102.6dp, growing 3.8dp above its slot) stays inside
+        // the tile: 24dp of headroom on top, funded by trimming the
+        // under-icon gap (label margin 8->4) and the under-text
+        // padding (10->6). Total tile height is unchanged.
+        cell.setPadding(dp(6), dp(24), dp(6), dp(6));
         cell.setFocusable(true);
         cell.setClickable(true);
+        // No framework focus highlight: it draws a hard rectangle
+        // at the cell's bounds (icon + label) behind the bloom,
+        // which read as a grey slab on the focused tile.
+        cell.setDefaultFocusHighlightEnabled(false);
         cell.setTag(app);
 
+        cell.setClipChildren(false);
+        Drawable iconArt = cleanIcon(app);
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setClipChildren(false);
+        iconWrap.setClipToPadding(false);
+        iconWrap.setLayoutParams(
+            new LinearLayout.LayoutParams(dp(95), dp(95)));
+
+        ImageView glow = new ImageView(this);
+        glow.setImageBitmap(makeGlowBitmap(
+            app.component.getPackageName() + ":grid", iconArt, 95, 24, false, true));
+        glow.setTag(glowAlphas.get(
+            app.component.getPackageName() + ":grid"));
+        glow.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams gridGlowParams =
+            new FrameLayout.LayoutParams(dp(285), dp(285));
+        gridGlowParams.gravity = Gravity.CENTER;
+        glow.setLayoutParams(gridGlowParams);
+        glow.setAlpha(0f);
+        iconWrap.addView(glow);
+
         ImageView icon = new ImageView(this);
-        icon.setImageDrawable(cleanIcon(app));
+        icon.setImageDrawable(iconArt);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(95), dp(95)));
-        icon.setClipToOutline(true);
+        FrameLayout.LayoutParams gridIconParams =
+            new FrameLayout.LayoutParams(dp(95), dp(95));
+        gridIconParams.gravity = Gravity.CENTER;
+        icon.setLayoutParams(gridIconParams);
+        icon.setElevation(dp(3));  // resting shadow, same as the bar
         icon.setOutlineAmbientShadowColor(0xFF000000);
         icon.setOutlineSpotShadowColor(0xFF000000);
-        float radius = dp(24);
-        icon.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-            }
-        });
-        cell.addView(icon);
+        applyIconOutline(icon, iconArt, dp(24));
+        iconWrap.addView(icon);
+        cell.addView(iconWrap);
 
         View label = makeLabelView(app.label, 15);
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
-        labelParams.setMargins(0, dp(8), 0, 0);
+        labelParams.setMargins(0, dp(4), 0, 0);
         label.setLayoutParams(labelParams);
         cell.addView(label);
 
@@ -1488,15 +2068,18 @@ public class MainActivity extends Activity {
             return true;
         });
         cell.setOnFocusChangeListener((v, hasFocus) -> {
-            // No elevation shadow here: it traces the icon view's square
-            // outline, which looks broken behind icons whose art isn't a
-            // full square (Play Store's glyph, wide banners). A soft glow
-            // behind the icon reads as focus without a fake shadow box.
-            v.setBackground(hasFocus
-                ? getDrawable(R.drawable.grid_focus_glow) : null);
-            float scale = hasFocus ? 1.10f : 1.0f;
-            shell.setScaleX(scale);
-            shell.setScaleY(scale);
+            // Same rule as the bar: the icon's resting shadow
+            // crossfades out while its blurred bloom fades in behind
+            // it, and reverses on blur.
+            fadeGlow(glow, hasFocus);
+            animateElevation(icon, hasFocus ? 0f : dp(3));
+            // Scale the icon wrap (icon + bloom), not the whole
+            // shell: the label stays put, like the bar where only
+            // the icon lifts. Scaling the shell pulsed the label
+            // with the tile and made the hover read as a block.
+            float scale = hasFocus ? 1.08f : 1.0f;
+            iconWrap.setScaleX(scale);
+            iconWrap.setScaleY(scale);
         });
 
         shell.addView(cell);
@@ -1519,22 +2102,45 @@ public class MainActivity extends Activity {
         cell.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
-        cell.setPadding(dp(6), dp(10), dp(6), dp(10));
+        cell.setPadding(dp(6), dp(24), dp(6), dp(6));
         cell.setFocusable(true);
         cell.setClickable(true);
+        cell.setDefaultFocusHighlightEnabled(false);
+
+        cell.setClipChildren(false);
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setClipChildren(false);
+        iconWrap.setClipToPadding(false);
+        iconWrap.setLayoutParams(
+            new LinearLayout.LayoutParams(dp(95), dp(95)));
+
+        ImageView glow = new ImageView(this);
+        glow.setImageBitmap(makeGlowBitmap("glyph", null, 95, 24, true, true));
+        glow.setTag(glowAlphas.get("glyph"));
+        glow.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams glyphGlowParams =
+            new FrameLayout.LayoutParams(dp(285), dp(285));
+        glyphGlowParams.gravity = Gravity.CENTER;
+        glow.setLayoutParams(glyphGlowParams);
+        glow.setAlpha(0f);
+        iconWrap.addView(glow);
 
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getDrawable(R.drawable.ic_settings));
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         icon.setPadding(dp(20), dp(20), dp(20), dp(20));
-        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(95), dp(95)));
-        cell.addView(icon);
+        FrameLayout.LayoutParams glyphIconParams =
+            new FrameLayout.LayoutParams(dp(95), dp(95));
+        glyphIconParams.gravity = Gravity.CENTER;
+        icon.setLayoutParams(glyphIconParams);
+        iconWrap.addView(icon);
+        cell.addView(iconWrap);
 
         View label = makeLabelView("Settings", 15);
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
-        labelParams.setMargins(0, dp(8), 0, 0);
+        labelParams.setMargins(0, dp(4), 0, 0);
         label.setLayoutParams(labelParams);
         cell.addView(label);
 
@@ -1544,11 +2150,10 @@ public class MainActivity extends Activity {
         cell.setOnFocusChangeListener((v, hasFocus) -> {
             icon.setImageDrawable(getDrawable(hasFocus
                 ? R.drawable.ic_settings_glow : R.drawable.ic_settings));
-            v.setBackground(hasFocus
-                ? getDrawable(R.drawable.grid_focus_glow) : null);
-            float scale = hasFocus ? 1.10f : 1.0f;
-            shell.setScaleX(scale);
-            shell.setScaleY(scale);
+            fadeGlow(glow, hasFocus);
+            float scale = hasFocus ? 1.08f : 1.0f;
+            iconWrap.setScaleX(scale);
+            iconWrap.setScaleY(scale);
         });
 
         shell.addView(cell);
@@ -1570,22 +2175,45 @@ public class MainActivity extends Activity {
         cell.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
-        cell.setPadding(dp(6), dp(10), dp(6), dp(10));
+        cell.setPadding(dp(6), dp(24), dp(6), dp(6));
         cell.setFocusable(true);
         cell.setClickable(true);
+        cell.setDefaultFocusHighlightEnabled(false);
+
+        cell.setClipChildren(false);
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setClipChildren(false);
+        iconWrap.setClipToPadding(false);
+        iconWrap.setLayoutParams(
+            new LinearLayout.LayoutParams(dp(95), dp(95)));
+
+        ImageView glow = new ImageView(this);
+        glow.setImageBitmap(makeGlowBitmap("glyph", null, 95, 24, true, true));
+        glow.setTag(glowAlphas.get("glyph"));
+        glow.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams glyphGlowParams =
+            new FrameLayout.LayoutParams(dp(285), dp(285));
+        glyphGlowParams.gravity = Gravity.CENTER;
+        glow.setLayoutParams(glyphGlowParams);
+        glow.setAlpha(0f);
+        iconWrap.addView(glow);
 
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getDrawable(R.drawable.ic_widgets));
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         icon.setPadding(dp(20), dp(20), dp(20), dp(20));
-        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(95), dp(95)));
-        cell.addView(icon);
+        FrameLayout.LayoutParams glyphIconParams =
+            new FrameLayout.LayoutParams(dp(95), dp(95));
+        glyphIconParams.gravity = Gravity.CENTER;
+        icon.setLayoutParams(glyphIconParams);
+        iconWrap.addView(icon);
+        cell.addView(iconWrap);
 
         View label = makeLabelView("Widgets", 15);
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
-        labelParams.setMargins(0, dp(8), 0, 0);
+        labelParams.setMargins(0, dp(4), 0, 0);
         label.setLayoutParams(labelParams);
         cell.addView(label);
 
@@ -1596,11 +2224,10 @@ public class MainActivity extends Activity {
         cell.setOnFocusChangeListener((v, hasFocus) -> {
             icon.setImageDrawable(getDrawable(hasFocus
                 ? R.drawable.ic_widgets_glow : R.drawable.ic_widgets));
-            v.setBackground(hasFocus
-                ? getDrawable(R.drawable.grid_focus_glow) : null);
-            float scale = hasFocus ? 1.10f : 1.0f;
-            shell.setScaleX(scale);
-            shell.setScaleY(scale);
+            fadeGlow(glow, hasFocus);
+            float scale = hasFocus ? 1.08f : 1.0f;
+            iconWrap.setScaleX(scale);
+            iconWrap.setScaleY(scale);
         });
 
         shell.addView(cell);
@@ -1647,59 +2274,6 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The bar's last entry: the expand arrow. A chevron on a dusk-indigo
-     * gradient in the background scene's family — not a grey box. It
-     * toggles the overflow section below the bar and flips to point up
-     * while the section is open.
-     */
-    private FrameLayout makeExpandTile() {
-        FrameLayout shell = tileShell(true);
-
-        ImageView icon = new ImageView(this);
-        icon.setImageDrawable(getDrawable(expanded
-            ? R.drawable.ic_chevron_up : R.drawable.ic_chevron_down));
-        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setPadding(dp(32), dp(32), dp(32), dp(32));
-        icon.setBackground(getDrawable(R.drawable.arrow_backdrop));
-        FrameLayout.LayoutParams arrowParams =
-            new FrameLayout.LayoutParams(dp(112), dp(112));
-        arrowParams.gravity = Gravity.CENTER;
-        icon.setLayoutParams(arrowParams);
-        icon.setFocusable(true);
-        icon.setClickable(true);
-        icon.setContentDescription(expanded ? "Fewer apps" : "More apps");
-        icon.setOutlineAmbientShadowColor(0xFF000000);
-        icon.setOutlineSpotShadowColor(0xFF000000);
-        float radius = dp(34);
-        icon.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-            }
-        });
-
-        icon.setOnClickListener(v -> {
-            if (moveIndex >= 0) {
-                endMove(true);
-                return;
-            }
-            setExpanded(!expanded);
-        });
-        icon.setOnFocusChangeListener((v, hasFocus) -> {
-            // Same rule as the app tiles: scale + shadow on the icon
-            // itself, tight elevation (darker core, faster fade).
-            v.setElevation(hasFocus ? dp(9) : 0f);
-            float scale = hasFocus ? 1.12f : 1.0f;
-            v.setScaleX(scale);
-            v.setScaleY(scale);
-        });
-
-        expandIcon = icon;
-        shell.addView(icon);
-        return shell;
-    }
-
-    /**
      * A tile's outer shell: just a wrapper so focus scale grows the tile
      * around its centre without disturbing the row's layout. The focus
      * shadow is native elevation on the tile itself — an earlier build
@@ -1720,9 +2294,25 @@ public class MainActivity extends Activity {
             // the first six fill the screen evenly and the rest scroll.
             int slotPx = (getResources().getDisplayMetrics().widthPixels
                 - dp(56)) / 6;
+            // Height is FIXED, never WRAP_CONTENT: the tile's glow
+            // child is 312dp tall, and a wrap-height shell measured
+            // itself against the glow, tripling the bar row's height
+            // and leaving the icons floating in the middle of it
+            // (Adarsh, 2026-11-24: "floating in the middle, looks
+            // stupid"). The glow overflows the shell visually
+            // (clipChildren is off) without sizing it.
+            // The fixed height is the headroom budget, not the icon
+            // size: the shell is 128dp and the icon 104dp, so the
+            // focus scale (1.12 -> 116.5dp) keeps 5.8dp of headroom
+            // inside the box and the move-mode scale (1.15 ->
+            // 119.6dp) keeps 4.2dp. The old geometry (112dp icon in
+            // a 112dp shell) poked the scaled icon 6.7dp above and
+            // below the box on hover. The row's total height is
+            // unchanged: 128dp shell + 0 margins = the old 112 + 8
+            // + 8.
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                slotPx, LinearLayout.LayoutParams.WRAP_CONTENT);
-            params.setMargins(0, dp(8), 0, dp(8));
+                slotPx, dp(128));
+            params.setMargins(0, 0, 0, 0);
             shell.setLayoutParams(params);
         } else {
             GridLayout.LayoutParams params = new GridLayout.LayoutParams();
