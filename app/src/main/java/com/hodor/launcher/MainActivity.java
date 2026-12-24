@@ -387,13 +387,7 @@ public class MainActivity extends Activity {
                     closeWidgetPanel();
                     return true;
                 }
-                int kcp = event.getKeyCode();
-                if (kcp == KeyEvent.KEYCODE_DPAD_LEFT
-                        || kcp == KeyEvent.KEYCODE_DPAD_RIGHT
-                        || kcp == KeyEvent.KEYCODE_DPAD_UP
-                        || kcp == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    playNav(sndCursor);
-                }
+                // The global focus listener plays one tick per row change.
                 return super.dispatchKeyEvent(event);
             }
             // Widget edit mode owns the keys: BACK exits, everything
@@ -453,7 +447,7 @@ public class MainActivity extends Activity {
                 if (focus != null && isDescendantOf(focus, barScroll)) {
                     if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN
                             && !expanded) {
-                        playNav(sndCursor);
+                        // The gallery focus change supplies the cursor tick.
                         setExpanded(true);
                         focusFirstGridTile();
                         return true;
