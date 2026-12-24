@@ -2,7 +2,14 @@ package com.hodor.launcher.widgets;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.drawable.BitmapDrawable;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -84,7 +91,6 @@ public class WidgetHost extends FrameLayout {
     /** Share the launcher's live background with every widget. */
     public void setBackgroundView(TextureView tv) {
         backgroundView = tv;
-        for (Widget w : registered) w.bindBackground(tv);
     }
 
     public void setEditModeListener(EditModeListener l) {
@@ -111,7 +117,6 @@ public class WidgetHost extends FrameLayout {
                     + " (cells only, max " + MAX_COL_SPAN + " wide)");
         }
         registered.add(w);
-        if (backgroundView != null) w.bindBackground(backgroundView);
 
         String saved = prefs.getString(w.id(), null);
         if (REMOVED.equals(saved)) return; // user took it off: pool
@@ -156,12 +161,12 @@ public class WidgetHost extends FrameLayout {
         v.setFocusable(false);
         addView(v);
         placements.put(w.id(), new int[]{col, row});
-        if (backgroundView != null) w.bindBackground(backgroundView);
         if (running) w.onStart();
     }
 
     private void unplace(Widget w, boolean markRemoved) {
         if (running) w.onStop();
+        cards.remove(w);
         removeView(w.view());
         int[] p = placements.remove(w.id());
         if (markRemoved) {
@@ -269,13 +274,130 @@ public class WidgetHost extends FrameLayout {
     // ---- lifecycle --------------------------------------------------
 
     public void startWidgets() {
+        if (running) return;
         running = true;
+        main.postDelayed(refreshGlass, 600);
         for (String id : placements.keySet()) byId(id).onStart();
     }
 
     public void stopWidgets() {
         running = false;
+        main.removeCallbacks(refreshGlass);
+        cards.clear();
+        capture = null;
+        if (renderer != null) {
+            renderer.getLooper().quitSafely();
+            renderer = null;
+        }
         for (String id : placements.keySet()) byId(id).onStop();
+    }
+
+    // View geometry and capture belong to the UI thread. The worker reads
+    // one immutable snapshot per batch, and never queues a second batch.
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Map<Widget, GlassCard> cards = new LinkedHashMap<>();
+    private Handler renderer;
+    private Bitmap capture;
+    private boolean busy;
+
+    private static final class GlassCard {
+        final FrostRenderer effect;
+        final Rect area = new Rect();
+        int width, height, left, top;
+        long nextUpdate;
+        Bitmap result;
+
+        GlassCard(int radius) {
+            effect = new FrostRenderer(radius);
+        }
+    }
+
+    private final Runnable refreshGlass = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long interval = 400;
+            if (!busy && isShown() && getAlpha() >= 0.5f
+                    && backgroundView != null && backgroundView.isAvailable()) {
+                interval = captureCards();
+            }
+            main.postDelayed(this, interval);
+        }
+    };
+
+    private long captureCards() {
+        int vw = backgroundView.getWidth(), vh = backgroundView.getHeight();
+        if (vw <= 0 || vh <= 0) return 400;
+        int width = Math.max(2, vw / 3), height = Math.max(2, vh / 3);
+        long now = SystemClock.uptimeMillis();
+        long interval = 400;
+        Map<Widget, GlassCard> batch = new LinkedHashMap<>();
+        int[] origin = new int[2], location = new int[2];
+        backgroundView.getLocationInWindow(origin);
+        for (Widget widget : registered) {
+            long period = widget.frostIntervalMs();
+            if (period == 0 || !isPlaced(widget) || !widget.view().isShown()) continue;
+            View view = widget.view();
+            interval = Math.min(interval, period);
+            GlassCard card = cards.computeIfAbsent(widget, key -> new GlassCard(dp(22)));
+            if (now < card.nextUpdate) continue;
+            view.getLocationInWindow(location);
+            card.width = view.getWidth();
+            card.height = view.getHeight();
+            card.left = view.getLeft();
+            card.top = view.getTop();
+            int x = location[0] - origin[0], y = location[1] - origin[1];
+            card.area.set(Math.round(x * (float) width / vw), Math.round(y * (float) height / vh),
+                Math.round((x + card.width) * (float) width / vw),
+                Math.round((y + card.height) * (float) height / vh));
+            if (card.area.isEmpty() || card.area.left < 0 || card.area.top < 0
+                    || card.area.right > width || card.area.bottom > height) continue;
+            batch.put(widget, card);
+        }
+        if (batch.isEmpty()) return interval;
+        if (capture == null || capture.getWidth() != width || capture.getHeight() != height) {
+            capture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        }
+        final Bitmap frame;
+        try {
+            frame = backgroundView.getBitmap(capture);
+        } catch (IllegalStateException unavailable) {
+            return interval;
+        }
+        if (frame == null) return interval;
+        if (renderer == null) {
+            HandlerThread thread = new HandlerThread("widget-glass");
+            thread.start();
+            renderer = new Handler(thread.getLooper());
+        }
+        batch.forEach((widget, card) -> card.nextUpdate = now + widget.frostIntervalMs());
+        busy = true;
+        renderer.post(() -> {
+            for (GlassCard card : batch.values()) {
+                try {
+                    card.result = card.effect.render(frame, card.area, card.width, card.height);
+                } catch (RuntimeException failedFrame) {
+                    card.result = null;
+                }
+            }
+            main.post(() -> publishCards(batch));
+        });
+        return interval;
+    }
+
+    private void publishCards(Map<Widget, GlassCard> batch) {
+        busy = false;
+        batch.forEach((widget, card) -> {
+            Bitmap result = card.result;
+            card.result = null;
+            // Removal or pause invalidates this card even if it was re-added.
+            if (result == null || cards.get(widget) != card) return;
+            View view = widget.view();
+            if (view.isShown() && getAlpha() >= 0.5f && view.getLeft() == card.left
+                    && view.getTop() == card.top && view.getWidth() == card.width
+                    && view.getHeight() == card.height) {
+                view.setBackground(new BitmapDrawable(getResources(), result));
+            }
+        });
     }
 
     // ---- edit mode --------------------------------------------------

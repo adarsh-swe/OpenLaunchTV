@@ -1,7 +1,6 @@
 package com.hodor.launcher.widgets;
 
 import android.content.Context;
-import android.view.TextureView;
 import android.view.View;
 
 import java.util.Locale;
@@ -29,9 +28,8 @@ public abstract class Widget {
     protected final Context ctx;
     private View view;
 
-    /** The launcher's live background, shared by the host for widgets
-     *  that blend into it (e.g. a frosted-glass card). May be null. */
-    protected TextureView backgroundView;
+    /** Zero opts out. Visible frosted cards share one video capture. */
+    long frostIntervalMs() { return 0; }
 
     protected Widget(Context ctx) {
         this.ctx = ctx;
@@ -97,10 +95,6 @@ public abstract class Widget {
      */
     public int heightDp() {
         return -1;
-    }
-
-    void bindBackground(TextureView tv) {
-        backgroundView = tv;
     }
 
     /** Build the widget's root view. Called once, lazily. */

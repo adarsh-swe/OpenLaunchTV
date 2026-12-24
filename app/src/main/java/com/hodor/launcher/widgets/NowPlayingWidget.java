@@ -6,21 +6,15 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorMatrix;
-import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Outline;
 import android.graphics.Paint;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.BitmapDrawable;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
@@ -61,18 +55,13 @@ import java.util.Locale;
 public class NowPlayingWidget extends Widget {
 
     private static final long TICK_MS = 500L;
-    private static final long FROST_MS = 400L;
 
     private static final int TEXT = Color.rgb(255, 255, 255);
     private static final int TEXT_DIM = Color.rgb(205, 212, 226);
     private static final int TEXT_FAINT = Color.rgb(160, 170, 190);
-    private static final int TINT = Color.argb(26, 15, 21, 38);
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private HandlerThread frostThread;
-    private Handler frostWorker;
     private boolean running;
-    private volatile boolean frostBusy;
 
     private FrameLayout cardView;
     private ImageView artView;
@@ -89,6 +78,7 @@ public class NowPlayingWidget extends Widget {
         super(ctx);
     }
 
+    @Override long frostIntervalMs() { return 400L; }
     @Override public String id() { return "nowplaying"; }
     @Override public String displayName() { return "Now Playing"; }
     @Override public String description() { return "What's playing on the TV"; }
@@ -257,11 +247,6 @@ public class NowPlayingWidget extends Widget {
     @Override
     public void onStart() {
         running = true;
-        if (frostThread == null) {
-            frostThread = new HandlerThread("nowplaying-widget");
-            frostThread.start();
-            frostWorker = new Handler(frostThread.getLooper());
-        }
         try {
             sessions = (MediaSessionManager)
                 ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
@@ -272,15 +257,12 @@ public class NowPlayingWidget extends Widget {
         refreshSessions();
         main.removeCallbacks(tickLoop);
         main.post(tickLoop);
-        main.removeCallbacks(frostLoop);
-        main.postDelayed(frostLoop, 600);
     }
 
     @Override
     public void onStop() {
         running = false;
         main.removeCallbacks(tickLoop);
-        main.removeCallbacks(frostLoop);
         if (sessions != null) {
             try {
                 sessions.removeOnActiveSessionsChangedListener(sessionsChanged);
@@ -522,215 +504,4 @@ public class NowPlayingWidget extends Widget {
         return b;
     }
 
-    // ---- frost ------------------------------------------------------
-    // Same recipe as the system/weather widgets: a blurred, tinted
-    // snapshot of the live background behind the card, retaken
-    // ~2.5x/second on a worker thread. Kept inside this bundle —
-    // widgets own their rendering end to end.
-
-    private Bitmap frostMask;
-    private int frostMaskW, frostMaskH;
-    private Bitmap frostBitmap;
-
-    private final Runnable frostLoop = new Runnable() {
-        @Override public void run() {
-            if (!running) return;
-            // The capture + blur run on the worker thread, never
-            // the main thread: at the old 150 ms on-main cadence
-            // they starved gallery scrolling (audit, 2026-11-25).
-            if (frostWorker != null && !frostQueued.get()) {
-                frostWorker.post(frostTask);
-            }
-            main.postDelayed(this, FROST_MS);
-        }
-    };
-
-    private final java.util.concurrent.atomic.AtomicBoolean frostQueued =
-        new java.util.concurrent.atomic.AtomicBoolean();
-
-    private final Runnable frostTask = new Runnable() {
-        @Override public void run() {
-            if (!frostQueued.compareAndSet(false, true)) return;
-            try {
-                if (running && cardView != null
-                        && cardView.getVisibility() == View.VISIBLE) {
-                    refreshFrost();
-                }
-            } finally {
-                frostQueued.set(false);
-            }
-        }
-    };
-
-    private void refreshFrost() {
-        if (frostBusy || cardView == null || backgroundView == null) return;
-        final int w = cardView.getWidth(), h = cardView.getHeight();
-        final int vw = backgroundView.getWidth(), vh = backgroundView.getHeight();
-        if (w == 0 || h == 0 || vw == 0 || vh == 0) return;
-        // While the app gallery is open the host fades the widget
-        // layer to near-invisible; refreshing frost then is pure
-        // cost during gallery scrolling (audit, 2026-11-25).
-        if (ancestorAlpha() < 0.5f) return;
-        final Bitmap frame;
-        try {
-            frame = backgroundView.getBitmap(
-                Math.max(2, vw / 3), Math.max(2, vh / 3));
-        } catch (Exception e) {
-            return;
-        }
-        if (frame == null) return;
-        int[] loc = new int[2];
-        cardView.getLocationOnScreen(loc);
-        float sx = frame.getWidth() / (float) vw;
-        float sy = frame.getHeight() / (float) vh;
-        final int cx = Math.round(loc[0] * sx), cy = Math.round(loc[1] * sy);
-        final int cw = Math.round(w * sx), ch = Math.round(h * sy);
-        if (cx < 0 || cy < 0 || cx + cw > frame.getWidth()
-                || cy + ch > frame.getHeight()
-                || isDark(frame, cx, cy, cw, ch)) {
-            frame.recycle();
-            return;
-        }
-        frostBusy = true;
-        // Already on the widget's worker thread (see frostLoop):
-        // run the crop/blur inline instead of spawning a thread
-        // per cycle; only the background swap touches the UI.
-        Bitmap result = null;
-        try {
-            result = makeFrost(frame, cx, cy, cw, ch, w, h);
-        } catch (Exception ignored) {
-        }
-        frame.recycle();
-        final Bitmap out = result;
-        main.post(() -> {
-            frostBusy = false;
-            if (out == null) return;
-            if (running && cardView != null) {
-                Bitmap prev = frostBitmap;
-                cardView.setBackground(
-                    new BitmapDrawable(ctx.getResources(), out));
-                frostBitmap = out;
-                if (prev != null && prev != out) prev.recycle();
-            } else {
-                out.recycle();
-            }
-        });
-    }
-
-    /** Combined alpha of this card and its ancestors: the host
-     *  fades the whole widget layer while the gallery is open. */
-    private float ancestorAlpha() {
-        float a = 1f;
-        View v = cardView;
-        while (v != null) {
-            a *= v.getAlpha();
-            android.view.ViewParent p = v.getParent();
-            v = p instanceof View ? (View) p : null;
-        }
-        return a;
-    }
-
-    private Bitmap makeFrost(Bitmap frame, int cx, int cy, int cw, int ch,
-                             int w, int h) {
-        Bitmap crop = Bitmap.createBitmap(frame, cx, cy, cw, ch);
-        Bitmap small = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888);
-        Canvas smallCanvas = new Canvas(small);
-        Paint satPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-        ColorMatrix cm = new ColorMatrix();
-        cm.setSaturation(1.25f);
-        satPaint.setColorFilter(new ColorMatrixColorFilter(cm));
-        smallCanvas.drawBitmap(crop, 0, 0, satPaint);
-        crop.recycle();
-        boxBlur(small, 5);
-        Bitmap big = Bitmap.createScaledBitmap(small, w, h, true);
-        small.recycle();
-
-        Canvas canvas = new Canvas(big);
-        canvas.drawColor(TINT);
-        Paint maskPaint = new Paint();
-        maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
-        canvas.drawBitmap(frostMask(w, h), 0, 0, maskPaint);
-        return big;
-    }
-
-    private Bitmap frostMask(int w, int h) {
-        if (frostMask != null && frostMaskW == w && frostMaskH == h) {
-            return frostMask;
-        }
-        if (frostMask != null) frostMask.recycle();
-        Bitmap mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        Canvas maskCanvas = new Canvas(mask);
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        p.setColor(Color.WHITE);
-        float r = dp(22);
-        maskCanvas.drawRoundRect(new RectF(0, 0, w, h), r, r, p);
-        boxBlur(mask, 4);
-        frostMask = mask;
-        frostMaskW = w;
-        frostMaskH = h;
-        return mask;
-    }
-
-    private static boolean isDark(Bitmap bmp, int x, int y, int w, int h) {
-        int[][] pts = {
-            {x + w / 2, y + h / 2},
-            {x + w / 4, y + h / 2},
-            {x + 3 * w / 4, y + h / 2},
-            {x + w / 2, y + h / 4},
-            {x + w / 2, y + 3 * h / 4},
-        };
-        for (int[] pt : pts) {
-            int px = bmp.getPixel(pt[0], pt[1]);
-            if (Color.red(px) > 12 || Color.green(px) > 12 || Color.blue(px) > 12) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static void boxBlur(Bitmap bmp, int radius) {
-        int w = bmp.getWidth(), h = bmp.getHeight();
-        if (radius <= 0 || w < 2 || h < 2) return;
-        int[] src = new int[w * h];
-        int[] dst = new int[w * h];
-        bmp.getPixels(src, 0, w, 0, 0, w, h);
-        blurPass(src, dst, w, h, radius, true);
-        blurPass(dst, src, w, h, radius, false);
-        bmp.setPixels(src, 0, w, 0, 0, w, h);
-    }
-
-    private static void blurPass(int[] src, int[] dst, int w, int h,
-                                 int radius, boolean horizontal) {
-        int n = 2 * radius + 1;
-        int outer = horizontal ? h : w;
-        int inner = horizontal ? w : h;
-        for (int o = 0; o < outer; o++) {
-            long a = 0, r = 0, g = 0, b = 0;
-            for (int i = -radius; i <= radius; i++) {
-                int p = src[pixIdx(o, clamp(i, inner), w, horizontal)];
-                a += p >>> 24;
-                r += (p >> 16) & 0xFF;
-                g += (p >> 8) & 0xFF;
-                b += p & 0xFF;
-            }
-            for (int i = 0; i < inner; i++) {
-                dst[pixIdx(o, i, w, horizontal)] = ((int) (a / n) << 24)
-                    | ((int) (r / n) << 16) | ((int) (g / n) << 8) | (int) (b / n);
-                int outP = src[pixIdx(o, clamp(i - radius, inner), w, horizontal)];
-                int inP = src[pixIdx(o, clamp(i + radius + 1, inner), w, horizontal)];
-                a += (inP >>> 24) - (outP >>> 24);
-                r += ((inP >> 16) & 0xFF) - ((outP >> 16) & 0xFF);
-                g += ((inP >> 8) & 0xFF) - ((outP >> 8) & 0xFF);
-                b += (inP & 0xFF) - (outP & 0xFF);
-            }
-        }
-    }
-
-    private static int pixIdx(int outer, int inner, int w, boolean horizontal) {
-        return horizontal ? outer * w + inner : inner * w + outer;
-    }
-
-    private static int clamp(int v, int size) {
-        return v < 0 ? 0 : (v >= size ? size - 1 : v);
-    }
 }
