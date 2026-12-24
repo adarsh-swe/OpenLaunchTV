@@ -6,6 +6,7 @@
          is restricted on Play but this is a sideloaded personal app. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -29,7 +30,10 @@
             android:screenOrientation="landscape"
             android:stateNotNeeded="true"
             android:theme="@style/Theme.HodorLauncher">
-            <intent-filter>
+            <!-- Priority above stock Google TV launcherx (priority=2 on
+                 Hisense), which otherwise always wins HOME with no
+                 chooser ever shown. -->
+            <intent-filter android:priority="10">
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />

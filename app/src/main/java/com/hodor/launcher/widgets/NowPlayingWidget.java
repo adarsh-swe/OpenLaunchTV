@@ -343,23 +343,20 @@ public class NowPlayingWidget extends Widget {
         long bestScore = Long.MIN_VALUE;
         if (all != null) {
             for (MediaController c : all) {
+                // (2026-12-23): Spotify-only, and only while
+                // actually playing on this TV — no idle/paused card.
+                if (!"com.spotify.tv.android".equals(c.getPackageName())) {
+                    continue;
+                }
                 MediaMetadata md = c.getMetadata();
                 if (md == null) continue;
                 String title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
                 if (title == null || title.isEmpty()) continue;
                 PlaybackState st = c.getPlaybackState();
                 int state = st != null ? st.getState() : PlaybackState.STATE_NONE;
-                if (state == PlaybackState.STATE_STOPPED
-                        || state == PlaybackState.STATE_ERROR) {
-                    continue;
-                }
-                // Spotify's TV app idles in STATE_NONE with a track
-                // still loaded — that is a paused track, not an empty
-                // session. Accept it when a real duration backs it;
-                // a bare NONE with no track stays hidden.
-                if (state == PlaybackState.STATE_NONE
-                        && md.getLong(MediaMetadata.METADATA_KEY_DURATION) <= 0) {
-                    continue;
+                if (state != PlaybackState.STATE_PLAYING
+                        && state != PlaybackState.STATE_BUFFERING) {
+                    continue; // paused/idle Spotify stays hidden
                 }
                 long score = st != null ? st.getLastPositionUpdateTime() : 0;
                 if (state == PlaybackState.STATE_PLAYING

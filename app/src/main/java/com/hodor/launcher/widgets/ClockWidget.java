@@ -21,7 +21,7 @@ import java.util.Locale;
 
 /**
  * Clock widget — one grid cell (218x100dp), movable and removable
- * like every other widget. The look (variant A, picked by Adarsh
+ * like every other widget. The look (variant A, picked
  * 2026-11-17 over the split-flap tiles): big bare text — the time
  * oversized in Bebas with AM/PM small at its baseline, the date
  * underneath in letterspaced bold sans caps. No card, no tiles.
@@ -67,7 +67,7 @@ public class ClockWidget extends Widget {
         // padding off, Bebas lays out at ~1.0em, so an 86sp time in
         // the old 64dp row was centred into a too-short box and
         // Android clipped the glyph tops and bottoms — the digits
-        // rendered sliced (Adarsh, 2026-11-24: "the clock is
+        // rendered sliced (2026-11-24: "the clock is
         // fucked"). 74sp in an 82dp row fits whole, and time +
         // date still fit the 100dp cell.
         LinearLayout timeRow = new LinearLayout(ctx);
@@ -79,7 +79,7 @@ public class ClockWidget extends Widget {
 
         // Time and AM/PM are ONE TextView: the AM/PM is a
         // relative-size span on the same baseline, so it sits on
-        // the digits' baseline exactly (Adarsh, 2026-11-24 23:23:
+        // the digits' baseline exactly (2026-11-24 23:23:
         // the vertically-centred PM "is floating" — align it to
         // the bottom). A separate PM view can only centre or
         // bottom-align its box, never the baseline. Letter

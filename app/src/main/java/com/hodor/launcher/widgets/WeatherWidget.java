@@ -1,6 +1,7 @@
 package com.hodor.launcher.widgets;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -28,6 +29,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -45,7 +47,7 @@ import java.util.Locale;
  * (the settings gear that used to sit there is now a tile in the
  * overflow section), balancing the clock across the top of the
  * screen. The content follows the iOS Weather widget's clarity
- * (Adarsh's reference, 2026-11-16): filled white pictograms drawn
+ * (the reference, 2026-11-16): filled white pictograms drawn
  * on canvas instead of unicode glyphs, the condition in a bold
  * sans sentence case, and a Feels-like line. Temperature and
  * place stay Bebas Neue — the launcher's own face — so the card
@@ -61,16 +63,33 @@ import java.util.Locale;
 public class WeatherWidget extends Widget {
 
     // ---- widget configuration -------------------------------------
-    private static final String PLACE = "Menlo Park";
-    private static final double LAT = 37.4530;
-    private static final double LON = -122.1817;
+    // Location comes from the TV itself: IP-geolocated (no key,
+    // HTTPS), cached for a day, last-known kept on failure. Nothing
+    // is hardcoded to a place — the same build works wherever the
+    // TV lives.
     private static final long REFRESH_MS = 30 * 60 * 1000L;
-    private static final long FROST_MS = 400L;
-    private static final String API =
-        "https://api.open-meteo.com/v1/forecast?latitude=" + LAT + "&longitude=" + LON
-        + "&current=temperature_2m,apparent_temperature,weather_code"
-        + "&daily=temperature_2m_max,temperature_2m_min,weather_code"
-        + "&forecast_days=3&timezone=America%2FLos_Angeles";
+    private static final long GEO_CACHE_MS = 24 * 60 * 60 * 1000L;
+    private static final long FROST_MS = 150L;
+    private static final String GEO_PREFS = "weather-location";
+    private static final String[] GEO_URLS = {
+        "https://ipwho.is/",
+        "https://ipapi.co/json/",
+    };
+
+    /** A resolved place: label + coordinates + IANA timezone. */
+    private static final class Place {
+        final String city;
+        final double lat, lon;
+        final String tz;
+        Place(String city, double lat, double lon, String tz) {
+            this.city = city;
+            this.lat = lat;
+            this.lon = lon;
+            this.tz = tz;
+        }
+    }
+
+    private volatile Place place;
 
     // ---- palette ----------------------------------------------------
     private static final int TEXT = Color.rgb(255, 255, 255);
@@ -96,16 +115,25 @@ public class WeatherWidget extends Widget {
     public WeatherWidget(Context ctx) {
         super(ctx);
         bebas = Typeface.createFromAsset(ctx.getAssets(), "fonts/bebas-neue.ttf");
+        place = loadCachedPlace();
     }
 
     @Override public String id() { return "weather"; }
-    @Override public String description() { return "Menlo Park forecast"; }
+    @Override public String description() { return "Local forecast"; }
     @Override public int colSpan() { return 2; }
     @Override public int rowSpan() { return 1; }
     @Override public int anchor() { return ANCHOR_TOP_RIGHT; }
 
-    // The card fills its cells exactly (no inset / custom height),
-    // so the top row's cards share one top and bottom edge.
+    // The drawn card frames the clock block's measured glyph
+    // extent (TV frame, 2026-11-16: time glyphs 40.5dp, date
+    // glyphs end 133dp) with ~4dp of air on each side, so the two
+    // header blocks read as one uniform band. (An exact-extent
+    // 93dp card read as shorter than the clock — the frost's
+    // feathered edge eats ~2dp of visible body per side.)
+    // Placement stays cell-based. Re-measure if the clock's
+    // type sizes change.
+    @Override public int topInsetDp() { return 8; }
+    @Override public int heightDp() { return 101; }
 
     // ---- view ------------------------------------------------------
 
@@ -139,7 +167,8 @@ public class WeatherWidget extends Widget {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         stackLp.setMargins(dp(16), 0, 0, 0);
         stack.setLayoutParams(stackLp);
-        placeView = text(PLACE.toUpperCase(Locale.US), 18, bebas, TEXT);
+        placeView = text(place != null
+            ? place.city.toUpperCase(Locale.US) : "LOCATING", 18, bebas, TEXT);
         placeView.setLetterSpacing(0.06f);
         condView = text(" ", 15, Typeface.SANS_SERIF, TEXT);
         condView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -218,18 +247,101 @@ public class WeatherWidget extends Widget {
         }
     };
 
+    private Place loadCachedPlace() {
+        try {
+            SharedPreferences p = ctx.getSharedPreferences(GEO_PREFS, Context.MODE_PRIVATE);
+            String city = p.getString("city", null);
+            if (city == null || city.isEmpty() || !p.contains("lat")) return null;
+            return new Place(city,
+                Double.longBitsToDouble(p.getLong("lat", 0L)),
+                Double.longBitsToDouble(p.getLong("lon", 0L)),
+                p.getString("tz", null));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean geoCacheFresh() {
+        try {
+            long at = ctx.getSharedPreferences(GEO_PREFS, Context.MODE_PRIVATE)
+                .getLong("at", 0L);
+            return at > 0 && System.currentTimeMillis() - at < GEO_CACHE_MS;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void savePlace(Place pl) {
+        try {
+            ctx.getSharedPreferences(GEO_PREFS, Context.MODE_PRIVATE).edit()
+                .putString("city", pl.city)
+                .putLong("lat", Double.doubleToLongBits(pl.lat))
+                .putLong("lon", Double.doubleToLongBits(pl.lon))
+                .putString("tz", pl.tz)
+                .putLong("at", System.currentTimeMillis())
+                .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String fetchJson(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(8000);
+        c.setRequestProperty("User-Agent", "OpenLaunchTV weather widget");
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    /** IP-geolocate the TV. Null on any failure (caller keeps last known). */
+    private Place geolocate() {
+        for (String url : GEO_URLS) {
+            try {
+                JSONObject o = new JSONObject(fetchJson(url));
+                if (o.optBoolean("error", false)) continue;
+                if (o.has("success") && !o.optBoolean("success", false)) continue;
+                String city = o.optString("city", "");
+                if (city.isEmpty() || !o.has("latitude") || !o.has("longitude")) continue;
+                String tz = null;
+                Object tzObj = o.opt("timezone");
+                if (tzObj instanceof JSONObject) {
+                    tz = ((JSONObject) tzObj).optString("id", null);
+                } else if (tzObj instanceof String) {
+                    tz = (String) tzObj;
+                }
+                return new Place(city, o.getDouble("latitude"),
+                    o.getDouble("longitude"), tz);
+            } catch (Exception ignored) {
+                // Try the next provider.
+            }
+        }
+        return null;
+    }
+
     private void fetchOnce() {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(API).openConnection();
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(8000);
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
+            if (place == null || !geoCacheFresh()) {
+                Place found = geolocate();
+                if (found != null) {
+                    place = found;
+                    savePlace(found);
+                }
             }
-            JSONObject root = new JSONObject(sb.toString());
+            Place pl = place;
+            if (pl == null) return; // No location yet; retry next cycle.
+            String tzParam = (pl.tz != null && !pl.tz.isEmpty())
+                ? URLEncoder.encode(pl.tz, "UTF-8") : "auto";
+            String api = "https://api.open-meteo.com/v1/forecast?latitude=" + pl.lat
+                + "&longitude=" + pl.lon
+                + "&current=temperature_2m,apparent_temperature,weather_code"
+                + "&daily=temperature_2m_max,temperature_2m_min,weather_code"
+                + "&forecast_days=3&timezone=" + tzParam;
+            JSONObject root = new JSONObject(fetchJson(api));
             JSONObject cur = root.getJSONObject("current");
             JSONObject daily = root.getJSONObject("daily");
             JSONArray dates = daily.getJSONArray("time");
@@ -251,6 +363,7 @@ public class WeatherWidget extends Widget {
                 dayCodes[i] = codes.getInt(i);
             }
             main.post(() -> {
+                placeView.setText(pl.city.toUpperCase(Locale.US));
                 iconView.setCode(code);
                 tempView.setText(temp + "°");
                 condView.setText(sentence(condition(code)));
@@ -271,16 +384,11 @@ public class WeatherWidget extends Widget {
     // from exactly the card's rectangle: downscaled hard (the
     // downscale itself does most of the softening), box-blurred,
     // tinted, then cut out with a feathered rounded-rect alpha mask.
-    // Snapshots retake ~2.5x/second so the scene keeps flowing
-    // behind the glass instead of freezing into a uniform wash.
-    // The cycle used to run at ~7x/second with the capture on the
-    // main thread and a fresh thread spawned per snapshot; it
-    // starved gallery scrolling, so capture + blur now run on the
-    // widget's worker thread and the cycle pauses while the host
-    // has the widget layer faded out (audit, 2026-11-25). The
-    // readback is done at 1/3 scale (the frost's working size
-    // anyway), the feather mask is cached, and the previous frame
-    // is recycled on swap.
+    // Snapshots retake ~7x/second so the scene keeps flowing behind
+    // the glass instead of freezing into a uniform wash. The readback
+    // is done at 1/3 scale (the frost's working size anyway), the
+    // feather mask is cached, and the previous frame is recycled on
+    // swap, so the faster cycle stays cheap.
 
     private Bitmap frostMask;
     private int frostMaskW, frostMaskH;
@@ -289,27 +397,8 @@ public class WeatherWidget extends Widget {
     private final Runnable frostLoop = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            // The capture + blur run on the worker thread, never
-            // the main thread: at the old 150 ms on-main cadence
-            // they starved gallery scrolling (audit, 2026-11-25).
-            if (worker != null && !frostQueued.get()) {
-                worker.post(frostTask);
-            }
+            refreshFrost();
             main.postDelayed(this, FROST_MS);
-        }
-    };
-
-    private final java.util.concurrent.atomic.AtomicBoolean frostQueued =
-        new java.util.concurrent.atomic.AtomicBoolean();
-
-    private final Runnable frostTask = new Runnable() {
-        @Override public void run() {
-            if (!frostQueued.compareAndSet(false, true)) return;
-            try {
-                if (running) refreshFrost();
-            } finally {
-                frostQueued.set(false);
-            }
         }
     };
 
@@ -318,10 +407,6 @@ public class WeatherWidget extends Widget {
         final int w = cardView.getWidth(), h = cardView.getHeight();
         final int vw = backgroundView.getWidth(), vh = backgroundView.getHeight();
         if (w == 0 || h == 0 || vw == 0 || vh == 0) return;
-        // While the app gallery is open the host fades the widget
-        // layer to near-invisible; refreshing frost then is pure
-        // cost during gallery scrolling (audit, 2026-11-25).
-        if (ancestorAlpha() < 0.5f) return;
         final Bitmap frame;
         try {
             // Read the surface back at the frost's 1/3 working scale:
@@ -347,48 +432,34 @@ public class WeatherWidget extends Widget {
             return;
         }
         frostBusy = true;
-        // Already on the widget's worker thread (see frostLoop):
-        // run the crop/blur inline instead of spawning a thread
-        // per cycle; only the background swap touches the UI.
-        Bitmap result = null;
-        try {
-            result = makeFrost(frame, cx, cy, cw, ch, w, h);
-        } catch (Exception ignored) {
-        }
-        frame.recycle();
-        final Bitmap out = result;
-        main.post(() -> {
-            frostBusy = false;
-            if (out == null) return;
-            if (running && cardView != null) {
-                Bitmap prev = frostBitmap;
-                cardView.setBackground(
-                    new BitmapDrawable(ctx.getResources(), out));
-                frostBitmap = out;
-                if (prev != null && prev != out) prev.recycle();
-            } else {
-                out.recycle();
+        new Thread(() -> {
+            Bitmap result = null;
+            try {
+                result = makeFrost(frame, cx, cy, cw, ch, w, h);
+            } catch (Exception ignored) {
             }
-        });
-    }
-
-    /** Combined alpha of this card and its ancestors: the host
-     *  fades the whole widget layer while the gallery is open. */
-    private float ancestorAlpha() {
-        float a = 1f;
-        View v = cardView;
-        while (v != null) {
-            a *= v.getAlpha();
-            android.view.ViewParent p = v.getParent();
-            v = p instanceof View ? (View) p : null;
-        }
-        return a;
+            frame.recycle();
+            final Bitmap out = result;
+            main.post(() -> {
+                frostBusy = false;
+                if (out == null) return;
+                if (running && cardView != null) {
+                    Bitmap prev = frostBitmap;
+                    cardView.setBackground(
+                        new BitmapDrawable(ctx.getResources(), out));
+                    frostBitmap = out;
+                    if (prev != null && prev != out) prev.recycle();
+                } else {
+                    out.recycle();
+                }
+            });
+        }, "weather-frost").start();
     }
 
     private Bitmap makeFrost(Bitmap frame, int cx, int cy, int cw, int ch,
                              int w, int h) {
         Bitmap crop = Bitmap.createBitmap(frame, cx, cy, cw, ch);
-        // Recipe B (Adarsh's pick, 2026-11-16): a lighter hand — /3
+        // Recipe B (the pick, 2026-11-16): a lighter hand — /3
         // downscale with saturation lifted 1.25, one blur pass, tint
         // alpha 26 — so the blurred scene reads through the card
         // instead of flattening into a tinted slab. The frame already
