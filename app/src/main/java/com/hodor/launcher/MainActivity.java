@@ -631,7 +631,7 @@ public class MainActivity extends Activity {
         // Background layers, back to front: the still photo on rootFrame
         // (fallback + first frame while the video warms up), then the live
         // video — the same dusk mountain-lake scene with the mist drifting,
-        // baked as a seamless 8-second loop — then the UI in root.
+        // baked as a seamless 12-second loop — then the UI in root.
         Drawable bg = getDrawable(R.drawable.bg_photo);
         if (bg instanceof BitmapDrawable) {
             ((BitmapDrawable) bg).setGravity(Gravity.FILL);
