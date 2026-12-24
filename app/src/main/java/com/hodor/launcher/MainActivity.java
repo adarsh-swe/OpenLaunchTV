@@ -300,6 +300,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (widgetHost != null) widgetHost.startWidgets();
         if (appsDirty) reloadApps();
         startBgPlayer();
@@ -307,9 +308,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        bgVideo.removeCallbacks(retryWallpaper);
         super.onPause();
         if (widgetHost != null) widgetHost.stopWidgets();
-        if (bgPlayer != null) {
+        if (bgPlayer != null && !bgPreparing) {
             try {
                 if (bgPlayer.isPlaying()) bgPlayer.pause();
             } catch (Exception ignored) {
@@ -324,13 +327,7 @@ public class MainActivity extends Activity {
             navPool.release();
             navPool = null;
         }
-        if (bgPlayer != null) {
-            try {
-                bgPlayer.release();
-            } catch (Exception ignored) {
-            }
-            bgPlayer = null;
-        }
+        releaseBgPlayer();
         if (bgSurface != null) {
             bgSurface.release();
             bgSurface = null;
@@ -533,6 +530,9 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean resumed;
+    private boolean bgPreparing;
+    private final Runnable retryWallpaper = this::startBgPlayer;
     private int bgRetries;
 
     /** Start (or revive) the live-background player on its surface.
@@ -540,7 +540,8 @@ public class MainActivity extends Activity {
      *  leaves the player at end-of-stream with no surface, and a bare
      *  start() then does nothing forever. Reattach + seek instead. */
     private void startBgPlayer() {
-        if (bgSurface == null) return;
+        if (!resumed || bgSurface == null || bgPreparing) return;
+        bgVideo.removeCallbacks(retryWallpaper);
         if (bgPlayer != null) {
             try {
                 bgPlayer.setSurface(bgSurface);
@@ -555,26 +556,29 @@ public class MainActivity extends Activity {
         }
         try {
             bgPlayer = new MediaPlayer();
-            AssetFileDescriptor afd = getResources().openRawResourceFd(R.raw.bg_live);
-            if (afd == null) {
-                releaseBgPlayer();
-                return;
+            try (AssetFileDescriptor afd = getResources().openRawResourceFd(R.raw.bg_live)) {
+                if (afd == null) {
+                    releaseBgPlayer();
+                    return;
+                }
+                bgPlayer.setDataSource(
+                    afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
             }
-            bgPlayer.setDataSource(
-                afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
-            afd.close();
             bgPlayer.setSurface(bgSurface);
             bgPlayer.setLooping(true);
             bgPlayer.setVolume(0f, 0f);
             bgPlayer.setOnPreparedListener(mp -> {
+                if (mp != bgPlayer) return;
+                bgPreparing = false;
                 bgRetries = 0;
                 bgVideoW = mp.getVideoWidth();
                 bgVideoH = mp.getVideoHeight();
                 adjustBgTransform();
-                mp.start();
+                if (resumed && bgSurface != null) mp.start();
             });
             // Looping should prevent this; if EOS still fires, restart.
             bgPlayer.setOnCompletionListener(mp -> {
+                if (mp != bgPlayer || !resumed || bgSurface == null) return;
                 try {
                     mp.seekTo(0);
                     mp.start();
@@ -582,12 +586,14 @@ public class MainActivity extends Activity {
                 }
             });
             bgPlayer.setOnErrorListener((mp, what, extra) -> {
+                if (mp != bgPlayer) return true;
                 releaseBgPlayer();
-                if (bgRetries++ < 3 && bgVideo != null) {
-                    bgVideo.postDelayed(this::startBgPlayer, 1000);
+                if (resumed && bgRetries++ < 3 && bgSurface != null) {
+                    bgVideo.postDelayed(retryWallpaper, 1000);
                 }
                 return true;
             });
+            bgPreparing = true;
             bgPlayer.prepareAsync();
         } catch (Exception e) {
             // The still photo underneath stays as the background.
@@ -596,6 +602,7 @@ public class MainActivity extends Activity {
     }
 
     private void releaseBgPlayer() {
+        bgPreparing = false;
         if (bgPlayer != null) {
             try {
                 bgPlayer.release();
@@ -653,7 +660,9 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-                if (bgPlayer != null) {
+                if (bgPreparing) {
+                    releaseBgPlayer();
+                } else if (bgPlayer != null) {
                     try {
                         bgPlayer.setSurface(null);
                     } catch (Exception ignored) {
