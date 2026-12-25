@@ -34,6 +34,7 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.SoundPool;
@@ -106,7 +107,8 @@ import java.util.Set;
  *    on-device. The pick is stored per package and survives restarts.
  *  - Uninstall: hands off to the system's own confirmation dialog.
  * TV Settings has no bar tile: it lives as a tile in the overflow
- * section (MENU opens it too).
+ * section (MENU opens it too), next to Widgets and Background —
+ * the latter opens a picker over the bundled live backgrounds.
  */
 public class MainActivity extends Activity {
 
@@ -118,6 +120,38 @@ public class MainActivity extends Activity {
     private static final String PREFS = "launcher";
     private static final String KEY_ORDER = "order";
     private static final String KEY_HIDDEN = "hidden";
+    private static final String KEY_BACKGROUND = "background";
+
+    /** One bundled live background: a looping video plus a still
+     *  frame of the same scene (picker thumbnail, and the fallback
+     *  shown while the video loads / if it ever fails). */
+    private static final class BackgroundOption {
+        final String id;
+        final String name;
+        final int videoRes;
+        final int stillRes;
+
+        BackgroundOption(String id, String name, int videoRes, int stillRes) {
+            this.id = id;
+            this.name = name;
+            this.videoRes = videoRes;
+            this.stillRes = stillRes;
+        }
+    }
+
+    /** The bundled backgrounds, in picker order. First is the default. */
+    private static final BackgroundOption[] BACKGROUNDS = {
+        new BackgroundOption("aurora", "Aurora",
+            R.raw.bg_aurora, R.drawable.bg_aurora),
+        new BackgroundOption("mist_mountains", "Mist Mountains",
+            R.raw.bg_mist_mountains, R.drawable.bg_mist_mountains),
+        new BackgroundOption("ocean", "Ocean",
+            R.raw.bg_ocean, R.drawable.bg_ocean),
+        new BackgroundOption("silk", "Silk",
+            R.raw.bg_silk, R.drawable.bg_silk),
+        new BackgroundOption("mist_classic", "Mist (classic)",
+            R.raw.bg_mist_classic, R.drawable.bg_mist_classic),
+    };
 
     private static final class AppEntry {
         final String label;
@@ -231,6 +265,12 @@ public class MainActivity extends Activity {
     private GridLayout pickerGrid;
     private TextView pickerTitle;
     private WidgetPanel widgetPanel;
+    /** The selected live background (persisted; Aurora by default). */
+    private BackgroundOption background = BACKGROUNDS[0];
+    /** Video resource the current bgPlayer was created for, or 0. */
+    private int bgPlayerResId;
+    private FrameLayout bgPickerOverlay;
+    private List<Runnable> bgPickerRefreshers = new ArrayList<>();
 
     /** Every launchable app, in saved order. Hidden ones included. */
     private List<AppEntry> currentApps = new ArrayList<>();
@@ -276,6 +316,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         hiddenPkgs = new HashSet<>(getSharedPreferences(PREFS, MODE_PRIVATE)
             .getStringSet(KEY_HIDDEN, Collections.emptySet()));
+        background = loadBackground();
         setContentView(buildUi());
         initNavSounds();
         // PSP-style: tick whenever focus lands on a new view. The first
@@ -372,6 +413,16 @@ public class MainActivity extends Activity {
                 if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
                     playNav(sndCancel);
                     closeMenu(true);
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            // The Background picker owns the keys while it is open:
+            // BACK closes it, everything else goes to its cards.
+            if (bgPickerOverlay != null) {
+                if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                    playNav(sndCancel);
+                    closeBackgroundPicker();
                     return true;
                 }
                 return super.dispatchKeyEvent(event);
@@ -489,7 +540,8 @@ public class MainActivity extends Activity {
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // MENU opens Android TV settings — a useful escape hatch that
         // doesn't cost a bar tile.
-        if (keyCode == KeyEvent.KEYCODE_MENU && menuOverlay == null) {
+        if (keyCode == KeyEvent.KEYCODE_MENU && menuOverlay == null
+                && bgPickerOverlay == null) {
             playNav(sndDecide);
             startActivity(new Intent(Settings.ACTION_SETTINGS)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -529,6 +581,48 @@ public class MainActivity extends Activity {
     private final Runnable retryWallpaper = this::startBgPlayer;
     private int bgRetries;
 
+    /** The persisted background choice, or the default (Aurora). */
+    private BackgroundOption loadBackground() {
+        String id = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getString(KEY_BACKGROUND, null);
+        for (BackgroundOption option : BACKGROUNDS) {
+            if (option.id.equals(id)) return option;
+        }
+        return BACKGROUNDS[0];
+    }
+
+    /** Paint the selected background's still frame under the video:
+     *  first frame while the loop warms up, and the fallback if the
+     *  player ever dies. Always matches the selected background. */
+    private void applyStillBackground() {
+        if (rootFrame == null) return;
+        Drawable bg = getDrawable(background.stillRes);
+        if (bg != null) {
+            bg = bg.mutate();
+            if (bg instanceof BitmapDrawable) {
+                ((BitmapDrawable) bg).setGravity(Gravity.FILL);
+            }
+        }
+        rootFrame.setBackground(bg);
+    }
+
+    /**
+     * Switch the live background: persist the choice, swap the still
+     * underneath, and restart the player on the new loop. The picker
+     * stays open (its CURRENT marker moves) so the change is visible
+     * behind it and another pick is one press away; BACK closes.
+     */
+    private void applyBackground(BackgroundOption option) {
+        background = option;
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit().putString(KEY_BACKGROUND, option.id).apply();
+        applyStillBackground();
+        bgRetries = 0;
+        releaseBgPlayer();
+        startBgPlayer();
+        for (Runnable refresh : bgPickerRefreshers) refresh.run();
+    }
+
     /** Start (or revive) the live-background player on its surface.
      *  Robust against the known death: surface destroyed while paused
      *  leaves the player at end-of-stream with no surface, and a bare
@@ -536,6 +630,11 @@ public class MainActivity extends Activity {
     private void startBgPlayer() {
         if (!resumed || bgSurface == null || bgPreparing) return;
         bgVideo.removeCallbacks(retryWallpaper);
+        if (bgPlayer != null && bgPlayerResId != background.videoRes) {
+            // The selection changed under a live player (applyBackground
+            // normally releases first; this keeps every path honest).
+            releaseBgPlayer();
+        }
         if (bgPlayer != null) {
             try {
                 bgPlayer.setSurface(bgSurface);
@@ -550,7 +649,8 @@ public class MainActivity extends Activity {
         }
         try {
             bgPlayer = new MediaPlayer();
-            try (AssetFileDescriptor afd = getResources().openRawResourceFd(R.raw.bg_live)) {
+            try (AssetFileDescriptor afd =
+                    getResources().openRawResourceFd(background.videoRes)) {
                 if (afd == null) {
                     releaseBgPlayer();
                     return;
@@ -558,11 +658,12 @@ public class MainActivity extends Activity {
                 bgPlayer.setDataSource(
                     afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
             }
+            bgPlayerResId = background.videoRes;
             bgPlayer.setSurface(bgSurface);
             bgPlayer.setLooping(true);
             bgPlayer.setVolume(0f, 0f);
             bgPlayer.setOnPreparedListener(mp -> {
-                if (mp != bgPlayer) return;
+                if (mp != bgPlayer) return; // superseded by a switch
                 bgPreparing = false;
                 bgRetries = 0;
                 bgVideoW = mp.getVideoWidth();
@@ -597,6 +698,7 @@ public class MainActivity extends Activity {
 
     private void releaseBgPlayer() {
         bgPreparing = false;
+        bgPlayerResId = 0;
         if (bgPlayer != null) {
             try {
                 bgPlayer.release();
@@ -629,15 +731,11 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        // Background layers, back to front: the still photo on rootFrame
-        // (fallback + first frame while the video warms up), then the live
-        // video — the same dusk mountain-lake scene with the mist drifting,
-        // baked as a seamless 8-second loop — then the UI in root.
-        Drawable bg = getDrawable(R.drawable.bg_photo);
-        if (bg instanceof BitmapDrawable) {
-            ((BitmapDrawable) bg).setGravity(Gravity.FILL);
-        }
-        rootFrame.setBackground(bg);
+        // Background layers, back to front: the selected scene's still
+        // photo on rootFrame (fallback + first frame while the video
+        // warms up), then its live looping video, then the UI in root.
+        // The Background tile in the overflow grid switches scenes.
+        applyStillBackground();
 
         bgVideo = new TextureView(this);
         bgVideo.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -1043,6 +1141,7 @@ public class MainActivity extends Activity {
         // corner belongs to the weather widget.
         allAppsGrid.addView(makeSettingsTile());
         allAppsGrid.addView(makeWidgetsTile());
+        allAppsGrid.addView(makeBackgroundTile());
         int shown = 0;
         for (AppEntry app : galleryApps()) {
             allAppsGrid.addView(makeTile(app));
@@ -1127,8 +1226,12 @@ public class MainActivity extends Activity {
     }
 
     private void focusFirstGridTile() {
-        if (allAppsGrid.getChildCount() > 0) {
-            View shell = allAppsGrid.getChildAt(0);
+        focusGridTile(0);
+    }
+
+    private void focusGridTile(int index) {
+        if (index >= 0 && index < allAppsGrid.getChildCount()) {
+            View shell = allAppsGrid.getChildAt(index);
             if (shell instanceof FrameLayout) {
                 View t = ((FrameLayout) shell).getChildAt(0);
                 t.post(t::requestFocus);
@@ -1880,6 +1983,241 @@ public class MainActivity extends Activity {
 
         shell.addView(cell);
         return shell;
+    }
+
+
+    /**
+     * The Background tile in the overflow grid, next to Widgets:
+     * opens the live-background picker overlay.
+     */
+    private FrameLayout makeBackgroundTile() {
+        FrameLayout shell = tileShell(false);
+
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT));
+        cell.setPadding(dp(6), dp(10), dp(6), dp(10));
+        cell.setFocusable(true);
+        cell.setClickable(true);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageDrawable(getDrawable(R.drawable.ic_background));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(dp(20), dp(20), dp(20), dp(20));
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(95), dp(95)));
+        cell.addView(icon);
+
+        View label = makeLabelView("Background", 15);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        labelParams.setMargins(0, dp(8), 0, 0);
+        label.setLayoutParams(labelParams);
+        cell.addView(label);
+
+        cell.setOnClickListener(v -> openBackgroundPicker());
+        cell.setOnFocusChangeListener((v, hasFocus) -> {
+            icon.setImageDrawable(getDrawable(hasFocus
+                ? R.drawable.ic_background_glow : R.drawable.ic_background));
+            v.setBackground(hasFocus
+                ? getDrawable(R.drawable.grid_focus_glow) : null);
+            float scale = hasFocus ? 1.10f : 1.0f;
+            shell.setScaleX(scale);
+            shell.setScaleY(scale);
+        });
+
+        shell.addView(cell);
+        return shell;
+    }
+
+    /**
+     * The Background picker: a centred glass card over the dimmed
+     * home screen (the Widgets panel's language), one thumbnail card
+     * per bundled live background. D-pad moves between cards, OK
+     * applies immediately — the scene changes behind the picker and
+     * the CURRENT marker moves — and BACK closes, returning focus
+     * to the Background tile in the grid.
+     */
+    private void openBackgroundPicker() {
+        if (bgPickerOverlay != null) return;
+
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.argb(130, 4, 6, 12));
+        overlay.setClickable(true);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(28), dp(24), dp(28), dp(20));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.argb(242, 13, 18, 30));
+        cardBg.setCornerRadius(dp(22));
+        cardBg.setStroke(dp(1), Color.argb(45, 255, 255, 255));
+        card.setBackground(cardBg);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+            dp(880), FrameLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        card.setLayoutParams(cardLp);
+        overlay.addView(card);
+
+        TextView title = new TextView(this);
+        title.setText("BACKGROUND");
+        try {
+            title.setTypeface(Typeface.createFromAsset(
+                getAssets(), "fonts/bebas-neue.ttf"));
+        } catch (Exception ignored) {
+        }
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
+        title.setTextColor(Color.WHITE);
+        title.setIncludeFontPadding(false);
+        card.addView(title);
+
+        TextView hint = new TextView(this);
+        hint.setText("Pick a live background. OK applies it right away — BACK closes.");
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        hint.setTextColor(Color.argb(170, 255, 255, 255));
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        hintLp.setMargins(0, dp(3), 0, 0);
+        hint.setLayoutParams(hintLp);
+        card.addView(hint);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, dp(16), 0, 0);
+        row.setLayoutParams(rowLp);
+        card.addView(row);
+
+        bgPickerRefreshers = new ArrayList<>();
+        List<View> cells = new ArrayList<>();
+        for (BackgroundOption option : BACKGROUNDS) {
+            cells.add(makeBackgroundCard(option, row));
+        }
+
+        // Chain d-pad focus strictly through the cards (the Widgets
+        // panel's lesson: assign IDs first, then link), so focus can
+        // never escape into the grid behind the picker.
+        for (View cell : cells) cell.setId(View.generateViewId());
+        for (int i = 0; i < cells.size(); i++) {
+            View cell = cells.get(i);
+            cell.setNextFocusLeftId(i == 0
+                ? cell.getId() : cells.get(i - 1).getId());
+            cell.setNextFocusRightId(i == cells.size() - 1
+                ? cell.getId() : cells.get(i + 1).getId());
+            cell.setNextFocusUpId(cell.getId());
+            cell.setNextFocusDownId(cell.getId());
+        }
+
+        bgPickerOverlay = overlay;
+        rootFrame.addView(overlay, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Land on the current background's card.
+        int current = 0;
+        for (int i = 0; i < BACKGROUNDS.length; i++) {
+            if (BACKGROUNDS[i] == background) current = i;
+        }
+        View target = cells.get(current);
+        target.post(target::requestFocus);
+    }
+
+    /** One thumbnail card in the Background picker. */
+    private View makeBackgroundCard(BackgroundOption option, LinearLayout row) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setPadding(dp(8), dp(8), dp(8), dp(10));
+        cell.setFocusable(true);
+        cell.setClickable(true);
+        LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cellLp.setMargins(dp(5), 0, dp(5), 0);
+        cell.setLayoutParams(cellLp);
+        cell.setContentDescription(option.name + " background");
+
+        ImageView thumb = new ImageView(this);
+        thumb.setImageResource(option.stillRes);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumb.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(82)));
+        float radius = dp(12);
+        thumb.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(),
+                    view.getHeight(), radius);
+            }
+        });
+        thumb.setClipToOutline(true);
+        cell.addView(thumb);
+
+        cell.addView(makeLabelView(option.name, 15));
+
+        TextView current = new TextView(this);
+        current.setText("● CURRENT");
+        current.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        current.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        current.setLetterSpacing(0.08f);
+        current.setTextColor(Color.rgb(52, 199, 89));
+        current.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams currentLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        currentLp.setMargins(0, dp(4), 0, 0);
+        current.setLayoutParams(currentLp);
+        cell.addView(current);
+
+        // Focus ring + CURRENT marker, refreshed on focus change and
+        // whenever a pick moves the selection.
+        Runnable refresh = () -> {
+            boolean isCurrent = option == background;
+            current.setVisibility(isCurrent ? View.VISIBLE : View.INVISIBLE);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(16));
+            if (cell.isFocused()) {
+                bg.setColor(Color.argb(38, 255, 255, 255));
+                bg.setStroke(dp(2), Color.argb(220, 255, 255, 255));
+            } else if (isCurrent) {
+                bg.setColor(Color.argb(18, 255, 255, 255));
+                bg.setStroke(dp(1), Color.argb(90, 52, 199, 89));
+            } else {
+                bg.setColor(Color.argb(0, 255, 255, 255));
+            }
+            cell.setBackground(bg);
+            float scale = cell.isFocused() ? 1.04f : 1.0f;
+            cell.setScaleX(scale);
+            cell.setScaleY(scale);
+        };
+        bgPickerRefreshers.add(refresh);
+        cell.setOnFocusChangeListener((v, hasFocus) -> refresh.run());
+        cell.setOnClickListener(v -> applyBackground(option));
+        refresh.run();
+
+        row.addView(cell);
+        return cell;
+    }
+
+    private void closeBackgroundPicker() {
+        if (bgPickerOverlay == null) return;
+        rootFrame.removeView(bgPickerOverlay);
+        bgPickerOverlay = null;
+        bgPickerRefreshers = new ArrayList<>();
+        // Back to the Background tile (Settings, Widgets, Background
+        // lead the grid) if the grid is still open behind the picker.
+        if (expanded) {
+            focusGridTile(2);
+        } else {
+            focusBarFirstTile();
+        }
     }
 
     /** Open the Widgets panel (enable/disable + rearrange entry). */

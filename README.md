@@ -8,7 +8,7 @@ The frosted weather card is live — the background video keeps flowing behind t
 
 ## Features
 
-- **Live background** — a seamless looping video (a still photo shows while it loads, and on pause)
+- **Live background** — five bundled seamless looping scenes (Aurora, Mist Mountains, Ocean, Silk, Mist (classic)); pick one from the **Background** tile in the overflow grid and it applies immediately and persists. A still frame of the scene shows while the video loads, and on pause
 - **Icons-only dock** — your pinned apps in a row; a chevron expands the full app grid below
 - **Bebas Neue clock + date** in the top-left; Settings lives in the overflow grid (MENU key also opens Settings)
 - **Long-press any tile:**
