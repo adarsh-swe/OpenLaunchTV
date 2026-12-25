@@ -353,12 +353,14 @@ public class MainActivity extends Activity {
         bgVideo.removeCallbacks(retryWallpaper);
         super.onPause();
         if (widgetHost != null) widgetHost.stopWidgets();
-        if (bgPlayer != null && !bgPreparing) {
-            try {
-                if (bgPlayer.isPlaying()) bgPlayer.pause();
-            } catch (Exception ignored) {
-            }
-        }
+        // Release, don't just pause: a paused MediaPlayer keeps its
+        // hardware decoder instance (c2.mtk.avc.decoder on MT9689).
+        // TVs have very few codec instances, so holding one in the
+        // background forces foreground apps (YouTube, 777tv) onto
+        // software decode or starves them entirely — jittery/no
+        // playback. onResume -> startBgPlayer recreates it; the
+        // still underneath covers the warm-up.
+        releaseBgPlayer();
     }
 
     @Override
@@ -752,14 +754,9 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-                if (bgPreparing) {
-                    releaseBgPlayer();
-                } else if (bgPlayer != null) {
-                    try {
-                        bgPlayer.setSurface(null);
-                    } catch (Exception ignored) {
-                    }
-                }
+                // Always release: keeping a surfaceless player alive
+                // holds the HW decoder other apps need (see onPause).
+                releaseBgPlayer();
                 if (bgSurface != null) {
                     bgSurface.release();
                     bgSurface = null;
